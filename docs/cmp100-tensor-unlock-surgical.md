@@ -1,6 +1,6 @@
 # Surgical CMP 100-210 tensor unlock (display-safe)
 
-**Status:** procedure only. The unlock has not been run. Do not run `/usr/local/sbin/cmp100-tensor-unlock` as installed.
+**Status:** procedure only. The unlock has not been run. Do not run `/usr/local/sbin/cmp100-tensor-unlock` as installed. Use [scripts/cmp100-tensor-unlock-surgical.sh](../scripts/cmp100-tensor-unlock-surgical.sh).
 
 **Host:** this workstation (`dev`). Not C4140. Not Lambda.
 
@@ -20,7 +20,7 @@ In [scripts/prompt-ladder-sweep.py](../scripts/prompt-ladder-sweep.py) the print
 |---|---|---|---|
 | 0 | `0000:03:00.0` | Quadro P4000, only display | Do not unbind. Do not unload `nvidia_drm` or `nvidia_modeset`. Do not stop LightDM. |
 | 1 | `0000:04:00.0` | Qwen3.5 llama-server, CUDA1 | Only target. |
-| 2 | `0000:A1:00.0` | Second llama-server | Leave bound unless unbind of card 1 fails because `nvidia_uvm` is shared. |
+| 2 | `0000:A1:00.0` | `virtus-cmp-qwen3vl-8b.service` | Leave running. Stop it only for an explicit second attempt with `--stop-vision`, then start it again before Qwen3.5. |
 
 `cmp100-tensor-unlock` selects `10de:1d84` only, so it will not pick the P4000 by device ID. The danger is earlier: the stock script stops `nvidia-persistenced`, then refuses to continue unless it can `modprobe -r` `nvidia_uvm`, `nvidia_drm`, and `nvidia_modeset`. Xorg on the P4000 holds DRM and modeset. Unloading them blanks the display.
 
@@ -47,21 +47,20 @@ test -r /var/lib/cmp100-unlocker/manifest.env && echo manifest_ok
 
 Open the remote VS Code session now, and run one harmless command through it (`hostname`). Do not start the unlock if that session is the only way back and you cannot reboot the machine yourself.
 
-## Wrapper rules
+## Wrapper
 
-Do not edit `/usr/local/sbin/cmp100-tensor-unlock` in place. Copy it and change only the copy.
-
-Keep the stock BDF checks, SHA checks, firmware restore, and cleanup. In the copy, delete the loop that unloads `nvidia_drm` and `nvidia_modeset`. Leave `nvidia.ko` loaded. Do not add a LightDM stop. Do not add a PCIe Gen2 step.
-
-Force the target:
+The script is [scripts/cmp100-tensor-unlock-surgical.sh](../scripts/cmp100-tensor-unlock-surgical.sh). It refuses every BDF except `0000:04:00.0`. It does not unload `nvidia`, `nvidia_drm`, `nvidia_modeset`, or `nvidia_uvm`. It does not stop LightDM. It does not start a llama unit.
 
 ```bash
-export CMP100_BDFS="0000:04:00.0"
+sudo bash scripts/cmp100-tensor-unlock-surgical.sh --check
+sudo bash scripts/cmp100-tensor-unlock-surgical.sh --apply
 ```
 
-If the copy still discovers every `10de:1d84` when that variable is empty, do not run it.
+`--apply` stops only `virtus-exp-qwen35-9b.service`, then unbinds `0000:04:00.0`. If that unbind says the device is busy, do not unload modeset. Rerun once with `--stop-vision` if you accept the vision serve going down. That flag stops `virtus-cmp-qwen3vl-8b.service`. Start that unit again before starting Qwen3.5.
 
-`nvidia_uvm` is shared by both llama-servers. First attempt: stop only the Qwen3.5 unit and unbind only `0000:04:00.0`. If that unbind fails while GPU 2 still holds UVM, stop the second llama-server and retry once. Still do not unload modeset. Still do not touch `0000:03:00.0`.
+On any failure the script restores the stock GV100 firmware, clears `driver_override`, and rebinds `0000:04:00.0` to `nvidia` if the driver answers. A kernel hang still needs a local reboot. This tunnel is only for the case where the display stays down and the machine is still up.
+
+Do not start `virtus-exp-qwen35-9b.service` until `nvidia-smi` shows CUDA0 `0000:03:00.0`, CUDA1 `0000:04:00.0`, and CUDA2 `0000:A1:00.0`. The script checks that map before it reports PASS. On PASS it tries to reapply the 1380 MHz lock on CUDA1. If that lock fails, the next ladder is not comparable with the earlier locked run.
 
 ## Run order
 
@@ -80,9 +79,9 @@ If the copy still discovers every `10de:1d84` when that variable is empty, do no
 
    `nvidia-smi` must show no compute PID on GPU 1. GPU 0 must still show Xorg. GPU 2 may still show its llama-server.
 
-3. Stop `nvidia-persistenced` only for the unbind. The wrapper must start it again on the way out, including on failure. Do not unload the NVIDIA driver.
+3. Run `--apply`. It stops `nvidia-persistenced` only for the unbind and starts it again on the way out. It does not unload the NVIDIA driver.
 
-4. Unbind only `0000:04:00.0`. Read the tensor register before any write.
+4. The script unbinds only `0000:04:00.0` and reads the tensor register before any write.
 
    - `0x00000888`: already unlocked. Rebind to `nvidia` and stop. Do not load the hook.
    - `0x00000999`: locked. Continue with the Nouveau ACR hook for this BDF only.
@@ -97,7 +96,7 @@ If the copy still discovers every `10de:1d84` when that variable is empty, do no
 
    All three GPUs must still be listed. The P4000 link must still be Gen3 x16. If the screen is black, start LightDM from the session that is still alive. If no session is alive, reboot from a local keyboard. Do not keep retrying the unlock.
 
-6. Start persistenced if the wrapper did not, then start only the Qwen3.5 unit.
+6. If `--stop-vision` was used, start `virtus-cmp-qwen3vl-8b.service` first. Then start the Qwen3.5 unit only after the CUDA map check passed.
 
    ```bash
    systemctl --user start virtus-exp-qwen35-9b.service
