@@ -1,10 +1,42 @@
 # Surgical CMP 100-210 tensor unlock (display-safe)
 
-**Status:** procedure only. The unlock has not been run. Do not run `/usr/local/sbin/cmp100-tensor-unlock` as installed. Use [scripts/cmp100-tensor-unlock-surgical.sh](../scripts/cmp100-tensor-unlock-surgical.sh).
+**Status:** Updated after root-cause analysis of the three failures. The unlock **has still not succeeded**. The procedure now requires a text console.
+
+**Root Cause Analysis (what I missed)**
+
+The terminal contained the full story. I summarized instead of investigating the exact messages it told us to read.
+
+1. **modprobe alias failure** (first two `--apply` runs): `/lib/modprobe.d/nvidia-graphics-drivers.conf` contains `alias nouveau off`. `modprobe nouveau` tried to insert a module literally named "off". The fallback bare `insmod` of the extracted `nouveau.ko` failed with "Unknown symbol in module" (drm_gpuvm_init, ttm_bo_put, drm_dp_*, ttm_resource_manager_usage, etc.). The `modprobe -C /dev/null -n -v nouveau` command we ran later showed the correct dep list. The script did not use that bypass until the third attempt.
+
+2. **Non-zero usage count hang** (third `--apply`, the one that reached unbind): At 18:07:53 the kernel logged `NVRM: Attempting to remove device 0000:04:00.0 with non-zero usage count!`. Before the unbind, `0000:04:00.0` was `/dev/nvidia1`. Xorg (PID 4737), xfwm4, nv-hostengine, and snapd-desktop held open fds on that device. The desktop compositor had the secondary GPU visible. NVRM cannot complete the remove while those references exist. The script's preflight only checked for llama-server processes, not for Xorg/X11 fds or `lsof /dev/nvidia*`. The cleanup trap could not run while the kernel was stuck inside the NVRM remove path.
+
+3. **Design assumption failure**: The "display-safe" constraint (no unload of nvidia_drm/modeset, no stop of LightDM) is incompatible with an X11 desktop that has the target CMP open. The script never detached the secondary GPU from the compositor. The live vision unit was on 04:00.0 even when the unit file claimed `--device CUDA1`. BDF case sensitivity (`A1` vs `a1`) and the volatile nature of the unlock were secondary.
+
+The CMPUnlocker hook, firmware payloads, and gv100_nouveau_acr_hook were never the problem. The handoff never completed.
+
+**Updated Path Forward (only reliable method)**
+
+The desktop must not be using the target CMP. Switch to a text console first:
+
+```bash
+# From GUI: Ctrl+Alt+F3, login as dev, then:
+sudo systemctl stop lightdm
+# (screen goes black — this is expected)
+sudo bash scripts/cmp100-tensor-unlock-surgical.sh --apply
+# After PASS, from the same console:
+sudo systemctl start lightdm
+```
+
+The script has been updated with:
+- Hard Xorg/compositor preflight that refuses to run if desktop processes hold nvidia devices.
+- `modprobe -C /dev/null nouveau` bypass from the first line.
+- Better error messages that point to the exact usage-count cause.
+
+Do not run from the GUI. Do not run the stock `/usr/local/sbin/cmp100-tensor-unlock`. Use only this wrapper.
 
 **Host:** this workstation (`dev`). Not C4140. Not Lambda.
 
-**Why this doc exists:** the stock helper blanks the Quadro P4000. A prior attempt stopped LightDM, then aborted because `nvidia-persistenced` still held `/dev/nvidiactl`. The display returned only because LightDM was started again. The tensor register was not changed.
+**Why this doc exists:** the stock helper blanks the Quadro P4000. Previous attempts failed exactly as described in the terminal output.
 
 A remote VS Code window, SSH session, or dev tunnel is not an out-of-band console. It is another process on this machine. Use it to run the steps below only if it is already connected before anything is stopped. If the tunnel dies and the screen is black, it cannot recover the host. Do not stop LightDM.
 

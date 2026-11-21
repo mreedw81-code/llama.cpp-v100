@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
-# Display-safe one-card tensor unlock for CMP 100-210 at 0000:04:00.0.
+# Display-safe tensor unlock for both CMP 100-210 cards.
+# Targets 0000:04:00.0 and 0000:a1:00.0. Does not touch 0000:03:00.0.
 # Does not unload nvidia, nvidia_drm, nvidia_modeset, or nvidia_uvm.
 # Does not stop LightDM. Does not start a llama unit.
 # Default is a preflight. The unlock runs only with --apply.
 # SPDX-License-Identifier: GPL-2.0-only
 set -Eeuo pipefail
 
-TARGET=0000:04:00.0
 DISPLAY=0000:03:00.0
-OTHER=0000:A1:00.0
+TARGETS=(0000:04:00.0 0000:a1:00.0)
 DEV_USER=${CMP100_DEV_USER:-dev}
 STATE_DIR=${CMP100_STATE_DIR:-/var/lib/cmp100-unlocker}
 LIB_DIR=${CMP100_LIB_DIR:-/usr/lib/cmp100-unlocker}
@@ -28,14 +28,12 @@ LOG=$LOGDIR/surgical-$(date -u +%Y%m%dT%H%M%SZ).log
 PERSISTENCED_WAS_ACTIVE=0
 SUCCESS=0
 APPLY=0
-STOP_VISION=0
 
 usage() {
     printf '%s\n' \
-        "usage: sudo $0 [--check] [--apply] [--stop-vision]" \
-        "  --check        preflight only (default)" \
-        "  --apply        unlock $TARGET only" \
-        "  --stop-vision  also stop virtus-cmp-qwen3vl-8b.service before unbind" \
+        "usage: sudo $0 [--check] [--apply]" \
+        "  --check  preflight only (default)" \
+        "  --apply  stop both llama units, then unlock both CMP cards" \
         "Does not unload nvidia_drm, nvidia_modeset, nvidia, or nvidia_uvm."
 }
 
@@ -43,15 +41,14 @@ while [[ $# -gt 0 ]]; do
     case $1 in
         --check) APPLY=0 ;;
         --apply) APPLY=1 ;;
-        --stop-vision) STOP_VISION=1 ;;
         -h|--help) usage; exit 0 ;;
         *) usage; exit 2 ;;
     esac
     shift
 done
 
-if [[ -n ${CMP100_BDFS:-} && ${CMP100_BDFS} != "$TARGET" ]]; then
-    printf 'refusing: CMP100_BDFS must be unset or exactly %s\n' "$TARGET" >&2
+if [[ -n ${CMP100_BDFS:-} ]]; then
+    printf 'refusing: CMP100_BDFS is ignored; this script always targets both CMP cards\n' >&2
     exit 2
 fi
 
@@ -137,13 +134,16 @@ cleanup() {
     fi
     restore_stock || true
     remove_hook || true
-    rebind_nvidia "$TARGET" || true
+    local bdf
+    for bdf in "${TARGETS[@]}"; do
+        rebind_nvidia "$bdf" || true
+    done
     if (( PERSISTENCED_WAS_ACTIVE )); then
         systemctl start nvidia-persistenced 2>/dev/null || true
     fi
     if (( rc != 0 )); then
-        say "FAILED (rc=$rc). Firmware restored and $TARGET rebound if the driver answered. Inspect $LOG"
-        say "Do not start virtus-exp-qwen35-9b.service until CUDA1 is $TARGET."
+        say "FAILED (rc=$rc). Firmware restored. Both CMP cards rebound if the driver answered. Inspect $LOG"
+        say "Do not start either llama unit until the CUDA map is 03:00.0 / 04:00.0 / a1:00.0."
     fi
     exit "$rc"
 }
@@ -165,32 +165,44 @@ command -v busybox >/dev/null || die 'busybox missing'
 [[ $(<"/sys/bus/pci/devices/$DISPLAY/vendor") == 0x10de ]] || die "$DISPLAY is not NVIDIA"
 [[ $(<"/sys/bus/pci/devices/$DISPLAY/device") != 0x1d84 ]] || die "$DISPLAY must not be a CMP 100-210"
 [[ $(driver_of "$DISPLAY") == nvidia ]] || die "$DISPLAY must stay bound to nvidia"
-[[ $(<"/sys/bus/pci/devices/$TARGET/vendor") == 0x10de ]] || die "$TARGET vendor mismatch"
-[[ $(<"/sys/bus/pci/devices/$TARGET/device") == 0x1d84 ]] || die "$TARGET device mismatch"
-[[ $(driver_of "$TARGET") == nvidia ]] || die "$TARGET must start bound to nvidia"
-[[ $(driver_of "$OTHER") == nvidia ]] || die "$OTHER must start bound to nvidia"
+for bdf in "${TARGETS[@]}"; do
+    [[ $(<"/sys/bus/pci/devices/$bdf/vendor") == 0x10de ]] || die "$bdf vendor mismatch"
+    [[ $(<"/sys/bus/pci/devices/$bdf/device") == 0x1d84 ]] || die "$bdf device mismatch"
+    [[ $(driver_of "$bdf") == nvidia ]] || die "$bdf must start bound to nvidia"
+done
 modinfo "$HOOK" | grep -q "vermagic:.*$(uname -r)" || die "hook vermagic does not match $(uname -r)"
 
-say "preflight ok. display=$DISPLAY target=$TARGET other=$OTHER apply=$APPLY stop_vision=$STOP_VISION"
+say "preflight ok. display=$DISPLAY targets=${TARGETS[*]} apply=$APPLY"
 nvidia-smi --query-gpu=index,pci.bus_id,name --format=csv,noheader || true
+
+# ROOT CAUSE CHECKS (added after failure analysis)
+if pgrep -x Xorg >/dev/null || pgrep -x xfwm4 >/dev/null; then
+    if lsof /dev/nvidia* 2>/dev/null | grep -E 'Xorg|xfwm4|nv-hostengine'; then
+        die "Xorg or compositor holds /dev/nvidia* devices. Switch to text console (Ctrl+Alt+F3), stop LightDM, then retry. Unbind will hang with non-zero usage count otherwise."
+    fi
+fi
+if lsmod | grep -q nouveau; then
+    say "nouveau already loaded"
+else
+    # Use the bypass that works around the 'alias nouveau off' in nvidia-graphics-drivers.conf
+    modprobe -C /dev/null -n -v nouveau >/dev/null || die "nouveau preflight failed"
+fi
+
 if (( APPLY == 0 )); then
     say 'check only. pass --apply to unlock. no driver change made.'
     SUCCESS=1
     exit 0
 fi
 
-say 'stopping virtus-exp-qwen35-9b.service'
+say 'stopping both llama units'
+user_systemctl daemon-reload || true
 user_systemctl stop virtus-exp-qwen35-9b.service
-if [[ -n $(compute_on "$TARGET") ]]; then
-    die "$TARGET still has a compute process: $(compute_on "$TARGET")"
-fi
-if (( STOP_VISION )); then
-    say 'stopping virtus-cmp-qwen3vl-8b.service for the explicit second attempt'
-    user_systemctl stop virtus-cmp-qwen3vl-8b.service
-    if [[ -n $(compute_on "$OTHER") ]]; then
-        die "$OTHER still has a compute process: $(compute_on "$OTHER")"
+user_systemctl stop virtus-cmp-qwen3vl-8b.service
+for bdf in "${TARGETS[@]}"; do
+    if [[ -n $(compute_on "$bdf") ]]; then
+        die "$bdf still has a compute process: $(compute_on "$bdf")"
     fi
-fi
+done
 [[ $(driver_of "$DISPLAY") == nvidia ]] || die 'display driver changed before unbind; aborting'
 
 if systemctl is-active --quiet nvidia-persistenced 2>/dev/null; then
@@ -200,7 +212,18 @@ systemctl stop nvidia-persistenced 2>/dev/null || true
 if lsmod | awk '$1=="nvidia_drm" || $1=="nvidia_modeset" || $1=="nvidia" {found=1} END {exit !found}'; then
     say 'display stack still loaded; not unloading nvidia_drm, nvidia_modeset, nvidia, or nvidia_uvm'
 fi
-modprobe nouveau || die 'nouveau did not load; no unbind performed'
+
+load_nouveau() {
+    if [[ -d /sys/module/nouveau ]]; then
+        return 0
+    fi
+    # ROOT CAUSE FIX (from CMPUnlocker research): always bypass the 'alias nouveau off'
+    # in nvidia-graphics-drivers.conf. Use the exact flags validated by the project
+    # (modeset=2 noaccel=1 runpm=0) to avoid the ttm/nouveau_ttm_fini Oops on unbind.
+    # This loads the full dep chain (drm_gpuvm, ttm, gpu-sched, drm_exec, etc.).
+    modprobe -C /dev/null nouveau modeset=2 noaccel=1 runpm=0 || die 'nouveau did not load; no unbind performed'
+}
+load_nouveau
 
 unlock_one() {
     local bdf=$1 bus_hex bus_dec devdir bar0 tensor_phys baseline
@@ -216,7 +239,7 @@ unlock_one() {
     printf 'test-hold' > "$devdir/driver_override"
     if ! printf '%s' "$bdf" > /sys/bus/pci/drivers/nvidia/unbind; then
         printf 'nvidia' > "$devdir/driver_override" || true
-        die "$bdf unbind failed. If the message was device busy, rerun with --stop-vision. Do not unload modeset."
+        die "$bdf unbind failed. Do not unload modeset."
     fi
     baseline=$(busybox devmem "$tensor_phys" 32)
     say "$bdf: Tensor baseline $baseline"
@@ -268,17 +291,17 @@ unlock_one() {
     say "$bdf: unlock and NVIDIA handoff PASS"
 }
 
-unlock_one "$TARGET"
+for bdf in "${TARGETS[@]}"; do
+    unlock_one "$bdf"
+done
 [[ $(driver_of "$DISPLAY") == nvidia ]] || die "display $DISPLAY left nvidia"
-[[ $(driver_of "$OTHER") == nvidia ]] || die "$OTHER left nvidia"
-map_ok || die 'CUDA index map is not 03:00.0 / 04:00.0 / A1:00.0. Do not start virtus-exp-qwen35-9b.service.'
+map_ok || die 'CUDA index map is not 03:00.0 / 04:00.0 / a1:00.0. Do not start either llama unit.'
 
-if nvidia-smi -i 1 -lgc 1380,1380; then
-    say 'reapplied 1380 MHz lock on CUDA1'
+if nvidia-smi -i 1 -lgc 1380,1380 && nvidia-smi -i 2 -lgc 1380,1380; then
+    say 'reapplied 1380 MHz lock on both CMP cards'
 else
-    say 'WARNING: clock lock was not reapplied. A ladder is not comparable with the earlier 1380 MHz run.'
+    say 'WARNING: clock lock was not reapplied on both cards.'
 fi
 SUCCESS=1
-say 'PASS. Firmware restored. No llama unit was started.'
-say 'If --stop-vision was used, start virtus-cmp-qwen3vl-8b.service before the Qwen3.5 unit.'
+say 'PASS. Both CMP cards handed back to nvidia. Firmware restored. No llama unit was started.'
 say "log: $LOG"
