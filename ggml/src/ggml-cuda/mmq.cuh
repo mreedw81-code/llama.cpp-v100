@@ -4,6 +4,7 @@
 
 #include <climits>
 #include <cstdint>
+#include <cstdlib>
 
 #define MMQ_DP4A_MAX_BATCH_SIZE 64 // Max. batch size to use for dp4a MMQ kernels when FP16 tensor cores are available.
 #define MMQ_ITER_K             256
@@ -1474,6 +1475,14 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
     GGML_ASSERT(config.nthreads % warp_size == 0);
     const int nwarps = config.nthreads / warp_size;
     const int nbytes_shared = mmq_get_nbytes_shared(config, cc);
+
+    if (std::getenv("GGML_CUDA_MMQ_TRACE") != nullptr) {
+        GGML_LOG_INFO(
+            "MMQ launch: device=%d cc=%d type=%s J=%d fallback=%d I=%d sram=%d K_vram=%d stream_k=%d prec_src1=%d rows=%lld cols=%lld ncols_max=%lld shared=%zu\n",
+            id, cc, ggml_type_name(type), J, fallback ? 1 : 0, config.I, (int) config.sram_layout,
+            config.K_vram, config.stream_k ? 1 : 0, (int) prec_src1,
+            (long long) args.nrows_x, (long long) args.ncols_dst, (long long) args.ncols_max, (size_t) nbytes_shared);
+    }
 
     const dim3 block_dims(warp_size, nwarps, 1);
 
