@@ -6121,6 +6121,10 @@ int32_t llama_layer_inp_sink_col(struct llama_context * ctx, llama_seq_id seq_id
     return ctx->layer_inp_sink_col(seq_id, pos);
 }
 
+bool llama_model_h_nextn_sink_ok(const struct llama_model * model) {
+    return model && model->h_nextn_sink_ok;
+}
+
 bool llama_enable_h_nextn_sink(struct llama_context * ctx, bool is_target, uint32_t n_h_rows) {
     return ctx->enable_h_nextn_sink(is_target, n_h_rows);
 }
