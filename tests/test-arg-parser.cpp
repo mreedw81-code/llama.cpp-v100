@@ -259,6 +259,27 @@ static void test(void) {
     assert(params.n_predict == 6789);
     assert(params.n_batch == 9090);
 
+#ifndef _WIN32
+    for (const char * mode : {"auto", "force", "cublas"}) {
+        unsetenv("GGML_CUDA_MMQ_MODE");
+        argv = {"binary_name", "--cuda-mmq", mode};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));
+        assert(std::string(getenv("GGML_CUDA_MMQ_MODE")) == mode);
+    }
+
+    argv = {"binary_name", "--cuda-mmq", "invalid"};
+    assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));
+
+    setenv("LLAMA_ARG_CUDA_MMQ", "cublas", 1);
+    setenv("GGML_CUDA_MMQ_MODE", "force", 1);
+    common_params env_params;
+    argv = {"binary_name", "-m", "model_file.gguf"};
+    assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), env_params, LLAMA_EXAMPLE_COMMON));
+    assert(std::string(getenv("GGML_CUDA_MMQ_MODE")) == "cublas");
+    unsetenv("LLAMA_ARG_CUDA_MMQ");
+    unsetenv("GGML_CUDA_MMQ_MODE");
+#endif
+
     // --draft cannot be used outside llama-speculative
     argv = {"binary_name", "--spec-draft-n-max", "123"};
     assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_SPECULATIVE));

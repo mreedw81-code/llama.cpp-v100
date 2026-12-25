@@ -26,6 +26,7 @@
 #include <cinttypes>
 #include <climits>
 #include <cmath>
+#include <cstdlib>
 #include <cstdarg>
 #include <filesystem>
 #include <fstream>
@@ -72,6 +73,16 @@ static std::string read_file(const std::string & fname) {
     std::string content((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
     file.close();
     return content;
+}
+
+static void set_process_environment(const char * name, const std::string & value) {
+#if defined(_WIN32)
+    if (_putenv_s(name, value.c_str()) != 0) {
+#else
+    if (setenv(name, value.c_str(), 1) != 0) {
+#endif
+        throw std::runtime_error(string_format("error: failed to set environment variable %s\n", name));
+    }
 }
 
 static const std::vector<common_arg> & get_common_arg_defs() {
@@ -2883,6 +2894,19 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             }
         }
     ).set_env("LLAMA_ARG_N_GPU_LAYERS"));
+    add_opt(common_arg(
+        {"--cuda-mmq"}, "{auto,force,cublas}",
+        "select CUDA quantized matrix multiplication policy:\n"
+        "- auto: use the built-in dispatch heuristic (default)\n"
+        "- force: use MMQ whenever a supported kernel is available\n"
+        "- cublas: disable MMQ; small-batch MMVQ remains enabled",
+        [](common_params &, const std::string & value) {
+            if (value != "auto" && value != "force" && value != "cublas") {
+                throw std::invalid_argument("invalid value");
+            }
+            set_process_environment("GGML_CUDA_MMQ_MODE", value);
+        }
+    ).set_env("LLAMA_ARG_CUDA_MMQ"));
     add_opt(common_arg(
         {"-sm", "--split-mode"}, "{none,layer,row,tensor}",
         "how to split the model across multiple GPUs, one of:\n"

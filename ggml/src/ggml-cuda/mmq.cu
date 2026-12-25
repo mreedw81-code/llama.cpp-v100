@@ -4,7 +4,37 @@
 #include "mmid.cuh"
 #include "ggml-cuda-expert.cuh"
 
+#include <cstdlib>
+#include <cstring>
 #include <cstdint>
+
+#ifndef GGML_CUDA_FORCE_MMQ
+enum class ggml_cuda_mmq_mode {
+    AUTO,
+    FORCE,
+    CUBLAS,
+};
+
+static ggml_cuda_mmq_mode ggml_cuda_get_mmq_mode() {
+    static const ggml_cuda_mmq_mode mode = []() {
+        const char * value = std::getenv("GGML_CUDA_MMQ_MODE");
+        if (value == nullptr || std::strcmp(value, "auto") == 0) {
+            return ggml_cuda_mmq_mode::AUTO;
+        }
+        if (std::strcmp(value, "force") == 0) {
+            GGML_LOG_INFO("GGML_CUDA_MMQ_MODE: forcing MMQ for supported matrix shapes\n");
+            return ggml_cuda_mmq_mode::FORCE;
+        }
+        if (std::strcmp(value, "cublas") == 0) {
+            GGML_LOG_INFO("GGML_CUDA_MMQ_MODE: MMQ disabled; using cuBLAS where applicable\n");
+            return ggml_cuda_mmq_mode::CUBLAS;
+        }
+        GGML_LOG_WARN("GGML_CUDA_MMQ_MODE has invalid value '%s'; using auto\n", value);
+        return ggml_cuda_mmq_mode::AUTO;
+    }();
+    return mode;
+}
+#endif
 
 static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream, const ggml_prec prec_src1) {
     switch (args.type_x) {
@@ -438,6 +468,13 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
         return false;
     }
 
+#ifndef GGML_CUDA_FORCE_MMQ
+    const ggml_cuda_mmq_mode mode = ggml_cuda_get_mmq_mode();
+    if (mode == ggml_cuda_mmq_mode::CUBLAS) {
+        return false;
+    }
+#endif
+
     // MMQ tiles require at least 48 KiB per-block shared memory; fall back to BLAS otherwise.
     {
         const int    id    = ggml_cuda_get_device();
@@ -459,6 +496,10 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
 
 #ifdef GGML_CUDA_FORCE_MMQ
     return true;
+#else
+    if (mode == ggml_cuda_mmq_mode::FORCE) {
+        return true;
+    }
 #endif //GGML_CUDA_FORCE_MMQ
 
     if (GGML_CUDA_CC_IS_NVIDIA(cc)) {
