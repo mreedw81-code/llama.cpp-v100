@@ -1,0 +1,30 @@
+# Q8_0 benchmark matrix — engine: build
+# generated: 2026-12-26T07:43:14Z
+# host: dev-Precision-Tower-7910   gpu: GPU-01f138bb-3413-fd91-10c9-b91001ac6d70, NVIDIA CMP 100-210
+# config: -ngl 99 -fa 1 -ctk q8_0 -ctv q8_0 -sm none -r 3
+
+## 1. Short-context baseline (spec §14)
+| gpt-oss 20B MXFP4 MoE          |  11.27 GiB |    20.91 B | CUDA       |  99 |   q8_0 |   q8_0 |   none |   1 |           pp512 |        544.32 ± 7.35 |
+| gpt-oss 20B MXFP4 MoE          |  11.27 GiB |    20.91 B | CUDA       |  99 |   q8_0 |   q8_0 |   none |   1 |           tg128 |         83.49 ± 0.43 |
+
+## 2. Prefill (spec §19) — fixed ub 512
+| gpt-oss 20B MXFP4 MoE          |  11.27 GiB |    20.91 B | CUDA       |  99 |   q8_0 |   q8_0 |   none |   1 |          pp4096 |        535.50 ± 3.14 |
+
+## 3. Decode at depth (spec §20) — the real 4K-context decode
+  d=0            83.40 ± 0.24
+  d=1024         81.56 ± 1.60
+  d=2048         81.47 ± 0.71
+  d=4096         79.68 ± 1.19
+  d=8192         77.76 ± 0.30
+
+## 4. Microbatch sweep (spec §19) — prefill ub 128..4096
+  ub=128   555.83 ± 0.97
+  ub=256   570.34 ± 3.78
+  ub=512   533.66 ± 2.10
+  ub=1024  598.12 ± 2.38
+  ub=2048  616.87 ± 3.42
+  ub=4096  613.21 ± 5.09
+
+## 5. Combined prompt+decode (spec §22) — -pg passes p,n pairs directly
+  pg=4096,128   553.48 ± 2.06
+  pg=8192,128   546.23 ± 17.02

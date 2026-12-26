@@ -1,0 +1,14 @@
+# K01-K06 MMQ experiment matrix — spec §16
+# generated: 2026-12-26T11:06:07Z
+# host: dev-Precision-Tower-7910   gpu: GPU-01f138bb-3413-fd91-10c9-b91001ac6d70
+# config: -ngl 99 -fa 1 -ctk q8_0 -ctv q8_0 -sm none
+# note: pp = prefill (batch >1), tg = batch-1 decode. Both measured per config.
+
+| cfg | engine | ub | pp | pp tok/s | tg | tg tok/s |
+|---|---|---|---|---|---|---|
+| K01 | build | 512 | 4096 | 532.56 ± 1.87 | 128 | 81.73 ± 1.69 |
+| K02 | build-sm70-mmq | 512 | 4096 | 1531.58 ± 3.79 | 128 | 81.46 ± 1.40 |
+| K03 | build-sm70-cublas | 512 | 4096 | 483.63 ± 1.61 | 128 | 82.03 ± 1.85 |
+| K04 | build | 2048 | 4096 | 611.78 ± 2.89 | 128 | 82.29 ± 1.66 |
+| K05 | build-sm70-mmq | 128 | 4096 | 781.47 ± 3.38 | 128 | 82.57 ± 1.09 |
+| K06 | build-sm70-mmq | 2048 | 4096 | 1916.00 ± 2.08 | 128 | 82.90 ± 0.34 |

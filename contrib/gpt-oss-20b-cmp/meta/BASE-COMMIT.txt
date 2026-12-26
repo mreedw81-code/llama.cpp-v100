@@ -1,0 +1,5 @@
+base_repo:  https://github.com/ggml-org/llama.cpp
+base_commit: c550d2f60bde72df19fcef1fef627895095b8ba8
+base_subject: ci : update Level Zero SDK to v1.33.1 and enable the L0/oneDNN CMake flags in the SYCL job (#29230)
+base_tag: b11096
+captured: 2026-12-26

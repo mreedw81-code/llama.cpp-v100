@@ -1,0 +1,10 @@
+[Unit]
+Description=Virtus deployment sidecar
+After=network-online.target
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /home/c4140/bin/deployment-sidecar.py --config /home/c4140/bin/deployment-sidecar/mistral5-nano-95b-a7b.json --port 8083
+Restart=on-failure
+RestartSec=5
+[Install]
+WantedBy=default.target

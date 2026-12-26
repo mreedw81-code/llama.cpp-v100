@@ -1,0 +1,166 @@
+# §17 dispatch instrumentation — measured, not inferred
+# generated: 2026-12-26T10:07:13Z
+# host: dev-Precision-Tower-7910   gpu: GPU-01f138bb-3413-fd91-10c9-b91001ac6d70
+# config: -ngl 99 -fa 1 -ctk q8_0 -ctv q8_0 -sm none -ub 512 -r 1
+
+## A: batch-1 decode  (p=0 n=64 d=0, exit 0, result-rows 1)
+```
+| gpt-oss 20B MXFP4 MoE          |  11.27 GiB |    20.91 B | CUDA       |  99 |   q8_0 |   q8_0 |   none |   1 |            tg64 |         77.35 ± 0.00 |
+
+mxfp4_mmq_calls               0
+mxfp4_mmvq_calls             96
+mxfp4_cublas_calls            0
+mxfp4_mmf_calls               0
+moe_dispatch_calls           96
+moe_fallback_calls            0
+moe_host_sync_count           0
+expert_gate_up_fusion_count    288
+cuda_graph_replay_count        64
+cuda_graph_rejection_count      0
+---- all-quant totals (mul_mat=196 mul_mat_id=96) ----
+  mmvq                  292
+  mmq                     0
+  cublas                  0
+  mmf                     0
+  sync-fallback           0
+  mul_mat    path=mmvq          type=8   ne11=1      ne12=1     experts=1     calls=194
+  mul_mat_id path=mmvq          type=39  ne11=1      ne12=1     experts=32    calls=48
+  mul_mat_id path=mmvq          type=39  ne11=1      ne12=4     experts=32    calls=48
+  mul_mat    path=mmvq          type=8   ne11=1      ne12=1     experts=0     calls=2
+```
+
+## B: batched prefill  (p=512 n=0 d=0, exit 0, result-rows 1)
+```
+| gpt-oss 20B MXFP4 MoE          |  11.27 GiB |    20.91 B | CUDA       |  99 |   q8_0 |   q8_0 |   none |   1 |           pp512 |        551.03 ± 0.00 |
+
+mxfp4_mmq_calls            2838
+mxfp4_mmvq_calls           1926
+mxfp4_cublas_calls         1908
+mxfp4_mmf_calls               0
+moe_dispatch_calls          144
+moe_fallback_calls          144
+moe_host_sync_count         144
+expert_gate_up_fusion_count      0
+cuda_graph_replay_count         0
+cuda_graph_rejection_count      0
+---- all-quant totals (mul_mat=7156 mul_mat_id=144) ----
+  mmvq                 1930
+  mmq                  2838
+  cublas               2388
+  mmf                     0
+  sync-fallback         144
+  mul_mat    path=cublas        type=8   ne11=512    ne12=1     experts=0     calls=192
+  mul_mat    path=cublas        type=8   ne11=1      ne12=512   experts=1     calls=192
+  mul_mat    path=mmq           type=39  ne11=13     ne12=1     experts=0     calls=105
+  mul_mat    path=mmq           type=39  ne11=1      ne12=13    experts=1     calls=105
+  mul_mat    path=mmvq          type=39  ne11=4      ne12=1     experts=0     calls=102
+  mul_mat    path=mmvq          type=39  ne11=1      ne12=4     experts=1     calls=102
+  mul_mat    path=mmvq          type=39  ne11=5      ne12=1     experts=0     calls=99
+  mul_mat    path=mmvq          type=39  ne11=1      ne12=5     experts=1     calls=99
+  mul_mat_id path=sync-fallback type=39  ne11=1      ne12=512   experts=32    calls=96
+  mul_mat    path=mmq           type=39  ne11=11     ne12=1     experts=0     calls=78
+  mul_mat    path=mmq           type=39  ne11=1      ne12=11    experts=1     calls=78
+  mul_mat    path=mmq           type=39  ne11=10     ne12=1     experts=0     calls=69
+  mul_mat    path=mmq           type=39  ne11=1      ne12=10    experts=1     calls=69
+  mul_mat    path=mmvq          type=39  ne11=8      ne12=1     experts=0     calls=57
+  mul_mat    path=mmvq          type=39  ne11=1      ne12=8     experts=1     calls=57
+  mul_mat    path=mmq           type=39  ne11=19     ne12=1     experts=0     calls=51
+  mul_mat    path=mmq           type=39  ne11=1      ne12=19    experts=1     calls=51
+  mul_mat    path=cublas        type=0   ne11=512    ne12=1     experts=0     calls=48
+  mul_mat    path=cublas        type=0   ne11=1      ne12=512   experts=1     calls=48
+  mul_mat    path=mmq           type=39  ne11=20     ne12=1     experts=0     calls=48
+  mul_mat    path=mmq           type=39  ne11=1      ne12=20    experts=1     calls=48
+  mul_mat_id path=sync-fallback type=39  ne11=4      ne12=512   experts=32    calls=48
+  mul_mat    path=mmq           type=39  ne11=29     ne12=1     experts=0     calls=42
+  mul_mat    path=mmq           type=39  ne11=1      ne12=29    experts=1     calls=42
+  mul_mat    path=mmq           type=39  ne11=18     ne12=1     experts=0     calls=36
+  mul_mat    path=mmq           type=39  ne11=1      ne12=18    experts=1     calls=36
+  mul_mat    path=mmq           type=39  ne11=24     ne12=1     experts=0     calls=30
+  mul_mat    path=mmq           type=39  ne11=1      ne12=24    experts=1     calls=30
+  mul_mat    path=mmq           type=39  ne11=26     ne12=1     experts=0     calls=27
+  mul_mat    path=mmq           type=39  ne11=1      ne12=26    experts=1     calls=27
+  mul_mat    path=mmq           type=39  ne11=22     ne12=1     experts=0     calls=24
+  mul_mat    path=mmq           type=39  ne11=1      ne12=22    experts=1     calls=24
+```
+
+## C: MoE routing at depth  (p=0 n=16 d=4096, exit 0, result-rows 1)
+```
+| gpt-oss 20B MXFP4 MoE          |  11.27 GiB |    20.91 B | CUDA       |  99 |   q8_0 |   q8_0 |   none |   1 |    tg16 @ d4096 |         75.43 ± 0.00 |
+
+mxfp4_mmq_calls           10692
+mxfp4_mmvq_calls           7362
+mxfp4_cublas_calls         7956
+mxfp4_mmf_calls               0
+moe_dispatch_calls          720
+moe_fallback_calls          576
+moe_host_sync_count         576
+expert_gate_up_fusion_count    432
+cuda_graph_replay_count        15
+cuda_graph_rejection_count      0
+---- all-quant totals (mul_mat=28084 mul_mat_id=720) ----
+  mmvq                 7660
+  mmq                 10692
+  cublas               9876
+  mmf                     0
+  sync-fallback         576
+  mul_mat    path=cublas        type=8   ne11=512    ne12=1     experts=0     calls=768
+  mul_mat    path=cublas        type=8   ne11=1      ne12=512   experts=1     calls=768
+  mul_mat    path=mmvq          type=39  ne11=4      ne12=1     experts=0     calls=390
+  mul_mat    path=mmvq          type=39  ne11=1      ne12=4     experts=1     calls=390
+  mul_mat_id path=sync-fallback type=39  ne11=1      ne12=512   experts=32    calls=384
+  mul_mat    path=mmvq          type=39  ne11=5      ne12=1     experts=0     calls=294
+  mul_mat    path=mmvq          type=39  ne11=1      ne12=5     experts=1     calls=294
+  mul_mat    path=mmvq          type=8   ne11=1      ne12=1     experts=1     calls=293
+  mul_mat    path=mmq           type=39  ne11=10     ne12=1     experts=0     calls=261
+  mul_mat    path=mmq           type=39  ne11=1      ne12=10    experts=1     calls=261
+  mul_mat    path=mmq           type=39  ne11=13     ne12=1     experts=0     calls=258
+  mul_mat    path=mmq           type=39  ne11=1      ne12=13    experts=1     calls=258
+  mul_mat    path=mmvq          type=39  ne11=8      ne12=1     experts=0     calls=252
+  mul_mat    path=mmq           type=39  ne11=12     ne12=1     experts=0     calls=246
+  mul_mat    path=mmq           type=39  ne11=1      ne12=12    experts=1     calls=246
+  mul_mat    path=mmq           type=39  ne11=18     ne12=1     experts=0     calls=204
+  mul_mat    path=mmq           type=39  ne11=1      ne12=18    experts=1     calls=204
+  mul_mat    path=cublas        type=0   ne11=512    ne12=1     experts=0     calls=192
+  mul_mat    path=cublas        type=0   ne11=1      ne12=512   experts=1     calls=192
+  mul_mat    path=mmq           type=39  ne11=19     ne12=1     experts=0     calls=177
+  mul_mat    path=mmq           type=39  ne11=1      ne12=19    experts=1     calls=177
+  mul_mat    path=mmq           type=39  ne11=25     ne12=1     experts=0     calls=141
+  mul_mat    path=mmq           type=39  ne11=1      ne12=25    experts=1     calls=141
+  mul_mat    path=mmq           type=39  ne11=20     ne12=1     experts=0     calls=123
+  mul_mat    path=mmq           type=39  ne11=1      ne12=20    experts=1     calls=123
+  mul_mat    path=mmq           type=39  ne11=30     ne12=1     experts=0     calls=123
+  mul_mat    path=mmq           type=39  ne11=1      ne12=30    experts=1     calls=123
+  mul_mat    path=mmq           type=39  ne11=22     ne12=1     experts=0     calls=120
+  mul_mat    path=mmq           type=39  ne11=1      ne12=22    experts=1     calls=120
+  mul_mat    path=mmq           type=39  ne11=26     ne12=1     experts=0     calls=105
+  mul_mat    path=mmq           type=39  ne11=1      ne12=26    experts=1     calls=105
+  mul_mat_id path=mmvq          type=39  ne11=1      ne12=1     experts=32    calls=72
+```
+
+## A': batch-1 decode, CUDA graphs off  (p=0 n=64 d=0, exit 0, result-rows 1)
+env: `GGML_CUDA_DISABLE_GRAPHS=1`
+```
+| gpt-oss 20B MXFP4 MoE          |  11.27 GiB |    20.91 B | CUDA       |  99 |   q8_0 |   q8_0 |   none |   1 |            tg64 |         73.53 ± 0.00 |
+
+mxfp4_mmq_calls               0
+mxfp4_mmvq_calls           3120
+mxfp4_cublas_calls            0
+mxfp4_mmf_calls               0
+moe_dispatch_calls         3120
+moe_fallback_calls            0
+moe_host_sync_count           0
+expert_gate_up_fusion_count   9360
+cuda_graph_replay_count         0
+cuda_graph_rejection_count      0
+---- all-quant totals (mul_mat=6370 mul_mat_id=3120) ----
+  mmvq                 9490
+  mmq                     0
+  cublas                  0
+  mmf                     0
+  sync-fallback           0
+  mul_mat    path=mmvq          type=8   ne11=1      ne12=1     experts=1     calls=6305
+  mul_mat_id path=mmvq          type=39  ne11=1      ne12=1     experts=32    calls=1560
+  mul_mat_id path=mmvq          type=39  ne11=1      ne12=4     experts=32    calls=1560
+  mul_mat    path=mmvq          type=8   ne11=1      ne12=1     experts=0     calls=65
+```
+

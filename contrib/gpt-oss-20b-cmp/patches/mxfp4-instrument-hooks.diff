@@ -1,0 +1,172 @@
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index a9038f1..5886fea 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -2,6 +2,28 @@
+ #include "ggml-impl.h"
+ #include "ggml-backend-impl.h"
+ 
++// Spec §17 runtime instrumentation. Counters are compiled in unconditionally but
++// only accumulate when GGML_MXFP4_INSTRUMENT is set in the environment.
++#include "ggml-cuda/mxfp4-instrument.h"
++
++// Record one mat-mul dispatch at the site that actually routes the work.
++// `op` is 0 for mul_mat and 1 for mul_mat_id. Cheap no-op when instrumentation is off.
++#define MXFP4_INSTR_NOTE(op, path, src0, src1, experts)                                       \
++    do {                                                                                      \
++        if (mxfp4_instr_enabled()) {                                                          \
++            static bool mxfp4_instr_type_init_ = false;                                       \
++            if (!mxfp4_instr_type_init_) {                                                    \
++                mxfp4_instr_set_mxfp4_type(static_cast<int>(GGML_TYPE_MXFP4));                \
++                mxfp4_instr_type_init_ = true;                                                \
++            }                                                                                 \
++            mxfp4_instr_record(static_cast<int>(op), static_cast<int>(path),                   \
++                               static_cast<int>((src0)->type),                                \
++                               static_cast<int64_t>((src1)->ne[1]),                           \
++                               static_cast<int64_t>((src1)->ne[2]),                           \
++                               static_cast<int64_t>(experts));                                \
++        }                                                                                     \
++    } while (0)
++
+ #include "ggml-cuda/allreduce.cuh"
+ #include "ggml-cuda/common.cuh"
+ #include "ggml-cuda/acc.cuh"
+@@ -1620,6 +1642,12 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
+ }
+ 
+ static void ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
++    // [MXFP4 INSTRUMENT] every cuBLAS mat-mat launch lands here.
++    if (mxfp4_instr_enabled()) {
++        mxfp4_instr_set_mxfp4_type(static_cast<int>(GGML_TYPE_MXFP4));
++        mxfp4_instr_record(0, MXFP4_PATH_CUBLAS, (int) src0->type,
++                           src1->ne[2], src1->ne[1], src0->ne[2]);
++    }
+     const int cc = ggml_cuda_info().devices[ctx.device].cc;
+     ggml_type compute_type = src0->type;
+     if (ggml_is_quantized(compute_type)) {
+@@ -1834,6 +1862,7 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
+     const bool bad_padding_clear = ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE
+         && ggml_nbytes(src0) != ggml_backend_buffer_get_alloc_size(src0->buffer, src0) && src0->view_src;
+     if (bad_padding_clear || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
++        MXFP4_INSTR_NOTE(0, MXFP4_PATH_CUBLAS, src0, src1, 0);
+         ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
+         return;
+     }
+@@ -1862,17 +1891,21 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
+         return;
+     }
+     if (ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, ne11, /*mul_mat_id =*/ false)) {
++        MXFP4_INSTR_NOTE(0, MXFP4_PATH_MMF, src0, src1, 0);
+         ggml_cuda_mul_mat_f(ctx, src0, src1, nullptr, dst);
+         return;
+     }
+     if (ggml_cuda_should_use_mmvq(src0->type, cc, ne11)) {
++        MXFP4_INSTR_NOTE(0, MXFP4_PATH_MMVQ, src0, src1, 0);
+         ggml_cuda_mul_mat_vec_q(ctx, src0, src1, nullptr, dst);
+         return;
+     }
+     if (ggml_cuda_should_use_mmq(src0->type, cc, ne11, /*n_experts =*/ 0)) {
++        MXFP4_INSTR_NOTE(0, MXFP4_PATH_MMQ, src0, src1, 0);
+         ggml_cuda_mul_mat_q(ctx, src0, src1, nullptr, dst);
+         return;
+     }
++    MXFP4_INSTR_NOTE(0, MXFP4_PATH_CUBLAS, src0, src1, 0);
+     ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
+ }
+ 
+@@ -1926,6 +1959,7 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor *
+             if (ggml_is_quantized(src0->type)) {
+                 const int mmvq_mmid_max = get_mmvq_mmid_max_batch(src0->type, cc);
+                 if (ne2 <= mmvq_mmid_max) {
++                    MXFP4_INSTR_NOTE(1, MXFP4_PATH_MMVQ, src0, src1, ne02);
+                     ggml_cuda_mul_mat_vec_q(ctx, src0, src1, ids, dst);
+                     return;
+                 }
+@@ -1938,11 +1972,13 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor *
+         }
+ 
+         if (ggml_cuda_should_use_mmq(src0->type, cc, ne12, /*n_experts=*/ne02)) {
++            MXFP4_INSTR_NOTE(1, MXFP4_PATH_MMQ, src0, src1, ne02);
+             ggml_cuda_mul_mat_q(ctx, src0, src1, ids, dst);
+             return;
+         }
+ 
+         if (ggml_cuda_should_use_mmf(src0->type, cc, WARP_SIZE, src0->ne, src0->nb, src1->ne[2], /*mul_mat_id=*/true)) {
++            MXFP4_INSTR_NOTE(1, MXFP4_PATH_MMF, src0, src1, ne02);
+             ggml_cuda_mul_mat_f(ctx, src0, src1, ids, dst);
+             return;
+         }
+@@ -1950,6 +1986,8 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor *
+ 
+     // note: this path should not be reached when recording CUDA graphs, because it requires stream synchronization
+     GGML_ASSERT(ggml_cuda_mul_mat_id_needs_sync(dst, cc));
++    MXFP4_INSTR_NOTE(1, MXFP4_PATH_SYNC, src0, src1, ne02);
++    mxfp4_instr_sync();
+     cudaStream_t stream = ctx.stream();
+ 
+     GGML_ASSERT(nb12 % nb11 == 0);
+@@ -4393,6 +4431,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+         }
+         // Launch graph
+         CUDA_CHECK(cudaGraphLaunch(graph->instance, cuda_ctx->stream()));
++        mxfp4_instr_graph_replay();
+ #else
+         GGML_UNUSED(graph_key);
+         graph_evaluated_or_captured = true;
+@@ -4408,6 +4447,7 @@ static bool ggml_cuda_graph_set_enabled(ggml_backend_cuda_context * cuda_ctx, co
+         if (ggml_cuda_info().devices[cuda_ctx->device].cc < GGML_CUDA_CC_VOLTA) {
+             if (!graph->disable_due_to_gpu_arch) {
+                 GGML_LOG_DEBUG("%s: disabling CUDA graphs due to GPU architecture\n", __func__);
++                mxfp4_instr_graph_reject();
+             }
+             graph->disable_due_to_gpu_arch = true;
+         }
+diff --git a/ggml/src/ggml-cuda/mmq.cu b/ggml/src/ggml-cuda/mmq.cu
+index b13b34e..01ce39e 100644
+--- a/ggml/src/ggml-cuda/mmq.cu
++++ b/ggml/src/ggml-cuda/mmq.cu
+@@ -82,8 +82,16 @@ static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, con
+     }
+ }
+ 
++#include "mxfp4-instrument.h"
++
+ void ggml_cuda_mul_mat_q(
+         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst) {
++    // [MXFP4 INSTRUMENT] every MMQ launch lands here.
++    if (mxfp4_instr_enabled()) {
++        mxfp4_instr_set_mxfp4_type(static_cast<int>(GGML_TYPE_MXFP4));
++        mxfp4_instr_record(ids ? 1 : 0, MXFP4_PATH_MMQ, (int) src0->type,
++                           src1->ne[2], src1->ne[1], src0->ne[2]);
++    }
+     GGML_ASSERT(        src1->type == GGML_TYPE_F32);
+     GGML_ASSERT(        dst->type  == GGML_TYPE_F32);
+     GGML_ASSERT(!ids || ids->type  == GGML_TYPE_I32); // Optional, used for batched GGML_MUL_MAT_ID.
+diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
+index a851553..3b82309 100644
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -1418,9 +1418,23 @@ static void mul_mat_vec_q_switch_type(
+     }
+ }
+ 
++#include "mxfp4-instrument.h"
++
+ void ggml_cuda_mul_mat_vec_q(
+         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
+         const ggml_cuda_mm_fusion_args_host * fusion) {
++    // [MXFP4 INSTRUMENT] every MMVQ launch lands here, including the fused MoE GLU executor.
++    // The type is set here too: the fused executor reaches this launcher without
++    // passing any ggml_cuda_mul_mat dispatch site, so a lazily-initialised type
++    // would leave the first shape's records uncounted as MXFP4.
++    if (mxfp4_instr_enabled()) {
++        mxfp4_instr_set_mxfp4_type(static_cast<int>(GGML_TYPE_MXFP4));
++        mxfp4_instr_record(ids ? 1 : 0, MXFP4_PATH_MMVQ, (int) src0->type,
++                           src1->ne[2], src1->ne[1], src0->ne[2]);
++        if (fusion) {
++            mxfp4_instr_fusion();
++        }
++    }
+     GGML_ASSERT(        src1->type == GGML_TYPE_F32);
+     GGML_ASSERT(        dst->type  == GGML_TYPE_F32);
+     GGML_ASSERT(!ids || ids->type  == GGML_TYPE_I32); // Optional, used for batched GGML_MUL_MAT_ID.

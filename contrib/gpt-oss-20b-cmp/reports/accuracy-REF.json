@@ -1,0 +1,139 @@
+{
+  "label": "REF",
+  "engine": "/home/dev/src/gpt-oss-20b-cmp/build",
+  "model": "/home/dev/src/gpt-oss-20b-cmp/models/gpt-oss-20b-MXFP4.gguf",
+  "config": [
+    "-ngl",
+    "99",
+    "-fa",
+    "on",
+    "-ctk",
+    "q8_0",
+    "-ctv",
+    "q8_0",
+    "-sm",
+    "none",
+    "--parallel",
+    "1"
+  ],
+  "seed": 42,
+  "temperature": "0",
+  "ppl": 1470.1606,
+  "results": [
+    {
+      "id": "coding_1",
+      "category": "Coding",
+      "passed": true,
+      "detail": "ok",
+      "output_head": "```python\ndef dedupe_preserve_order(xs):\n    seen = set()\n    result = []\n    for x in xs:\n        if x not in seen:\n            seen.add(x)\n            result.append(x)\n    return result\n\nprint(dedupe_preserve_order([3, 1, 3, 2, 1, 4]))\n```"
+    },
+    {
+      "id": "debugging_1",
+      "category": "Debugging",
+      "passed": true,
+      "detail": "ok",
+      "output_head": "**Offending expression**\n\n```python\nreturn total / len(xs) + 1\n```\n\nThe `+ 1` incorrectly adds one to the computed mean.\n\n**Corrected function**\n\n```python\ndef mean(xs):\n    total = 0\n    for x in xs:\n        total += x\n    return total / len(xs)          # <-- fixed\n\nprint(mean([2, 4, 6]))\n```\n\nThis prints `4.0`, the correct arithmetic mean of `[2, 4, 6]`."
+    },
+    {
+      "id": "reasoning_1",
+      "category": "Reasoning",
+      "passed": true,
+      "detail": "ANSWER=24",
+      "output_head": "The net filling rate is \\(7 \\text{ L/min} - 3 \\text{ L/min} = 4 \\text{ L/min}\\).  \nTo fill a 96\u2011litre tank at this rate takes\n\n\\[\n\\frac{96 \\text{ L}}{4 \\text{ L/min}} = 24 \\text{ minutes}.\n\\]\n\nANSWER=24"
+    },
+    {
+      "id": "structured_1",
+      "category": "Structured output",
+      "passed": true,
+      "detail": "ok",
+      "output_head": "{\"title\":\"The Great Gatsby\",\"author\":\"F. Scott Fitzgerald\",\"year\":1925,\"tags\":[\"classic\",\"American literature\",\"1920s\",\"novel\"]}"
+    },
+    {
+      "id": "toolcall_1",
+      "category": "Tool calling",
+      "passed": true,
+      "detail": "ok",
+      "output_head": "{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Reykjavik\",\"unit\":\"celsius\"}}"
+    },
+    {
+      "id": "toolresult_1",
+      "category": "Tool results",
+      "passed": true,
+      "detail": "FACT=3|snow",
+      "output_head": "It is 3\u00b0C with snow. FACT=3|snow"
+    },
+    {
+      "id": "longctx_1",
+      "category": "Long-context retrieval",
+      "passed": true,
+      "detail": "VALUE=8388608",
+      "output_head": "VALUE=8388608"
+    },
+    {
+      "id": "exact_1",
+      "category": "Exact retrieval",
+      "passed": true,
+      "detail": "ok",
+      "output_head": "`def validate_session_token(token: str, audience: str, leeway_seconds: int) -> bool:`"
+    },
+    {
+      "id": "multifile_1",
+      "category": "Multi-file reasoning",
+      "passed": true,
+      "detail": "AFFECTS=b/ingest.py SYMBOL=MAX_SHARD_BYTES",
+      "output_head": "AFFECTS=b/ingest.py SYMBOL=MAX_SHARD_BYTES"
+    },
+    {
+      "id": "instruct_1",
+      "category": "Instruction retention",
+      "passed": true,
+      "detail": "3 bullets, contains-e=False",
+      "output_head": "- H2O is a compound.  \n- It is vital for all living.  \n- It boils at 100\u00b0C."
+    },
+    {
+      "id": "swa_1",
+      "category": "Sliding-window attention",
+      "passed": true,
+      "detail": "code='ZEBRA-4419'"
+    },
+    {
+      "id": "prefix_1",
+      "category": "Prefix reuse",
+      "passed": true,
+      "detail": "first='NIGHTJAR' second='NIGHTJAR'"
+    },
+    {
+      "id": "cachepos_1",
+      "category": "Cache positions",
+      "passed": true,
+      "detail": "sum=66"
+    },
+    {
+      "id": "overflow_1",
+      "category": "Context overflow",
+      "passed": true,
+      "detail": "HTTP 400: {\"error\":{\"code\":400,\"message\":\"request (16068 tokens) exceeds the available context size (512 tokens), try increasing i; still-healthy=True"
+    },
+    {
+      "id": "streaming_1",
+      "category": "Streaming",
+      "passed": true,
+      "detail": "chunks=41 stop=True err=None"
+    },
+    {
+      "id": "cancel_1",
+      "category": "Cancellation",
+      "passed": true,
+      "detail": "read=3 chunks then recovered=True"
+    },
+    {
+      "id": "ppl_1",
+      "category": "Perplexity",
+      "passed": true,
+      "detail": "1470.1606"
+    }
+  ],
+  "passed": 17,
+  "failed": 0,
+  "skipped": 0
+}

@@ -1,0 +1,26 @@
+# Context ladder — spec §13 (measured via llama-server)
+# generated: 2026-12-26T10:42:36Z
+# host: dev-Precision-Tower-7910   gpu: GPU-01f138bb-3413-fd91-10c9-b91001ac6d70
+# engine: llama.cpp/build-sm70-mmq
+# config: -ngl 99 -fa on -ctk q8_0 -ctv q8_0 -sm none --parallel 1 -ub 512
+# pp/tg measured with a ~512-token prompt and 64 generated tokens, temperature 0.
+# fill = end-to-end request whose prompt is ~(ctx-64) tokens; this is the usable-window proof.
+
+| ctx | load | pp512 tok/s | tg64 tok/s | resident VRAM MiB | fill test |
+|---|---|---|---|---|---|
+| 8192 | OK | 1098.31 | 76.28 | 11465 | OK 8119+8 tok pp=1474.1 |
+| 16384 | OK | 1101.83 | 76.47 | 11575 | OK 16303+8 tok pp=1241.0 |
+| 32768 | OK | 1150.87 | 72.83 | 11801 | OK 32693+8 tok pp=933.5 |
+| 49152 | OK | 1145.66 | 74.18 | 12053 | OK 49083+8 tok pp=746.3 |
+| 65536 | OK | 1061.27 | 76.85 | 12305 | OK 65451+8 tok pp=621.5 |
+| 98304 | OK | 1112.57 | 76.48 | 12809 | OK 98231+8 tok pp=464.8 |
+| 131072 | OK | 1094.51 | 76.01 | 13313 | OK 130989+8 tok pp=371.5 |
+
+## Verdict
+
+- allocated: 8192, 16384, 32768, 49152, 65536, 98304, 131072
+- full-window request succeeded: 8192, 16384, 32768, 49152, 65536, 98304, 131072
+- maximum usable context: **131072**
+- §23 mandatory floor 16,384: PASS
+- §23 primary target 32,768: PASS
+- extended 65,536: PASS

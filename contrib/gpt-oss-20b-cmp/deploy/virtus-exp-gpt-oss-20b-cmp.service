@@ -1,0 +1,38 @@
+# virtus-exp-gpt-oss-20b-cmp.service — spec §30 experimental service.
+#
+# Install (user unit, matching the fleet's existing --user units):
+#   mkdir -p ~/.config/systemd/user
+#   cp deploy/experimental/virtus-exp-gpt-oss-20b-cmp.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user start virtus-exp-gpt-oss-20b-cmp
+#
+# Deliberate choices:
+#   * Restart=no — §30 forbids automated restart that bypasses the mandatory
+#     preflight. The launcher re-verifies GPU identity and stop conditions on
+#     every start, so a supervised restart is required, not automatic.
+#   * ExecStart is the fail-closed launcher, never llama-server directly, so the
+#     21 launcher checks cannot be skipped.
+#   * No EnvironmentFile for GPU selection: the launcher owns isolation.
+
+[Unit]
+Description=Virtus experimental GPT-OSS-20B MXFP4 on CMP 100-210 (port 18120)
+Documentation=file:///home/dev/src/gpt-oss-20b-cmp/ASSIGNMENT.md
+After=network.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+WorkingDirectory=/home/dev/src/gpt-oss-20b-cmp
+Environment=CUDA_HOME=/home/dev/cuda-12.6
+Environment=ENGINE=/home/dev/src/gpt-oss-20b-cmp/build
+ExecStart=/home/dev/src/gpt-oss-20b-cmp/scripts/launch-experimental-server.sh
+Restart=no
+KillMode=mixed
+KillSignal=SIGTERM
+TimeoutStopSec=90
+
+# The launcher must fail closed; surface that as a clear unit failure.
+SuccessExitStatus=0
+
+[Install]
+WantedBy=default.target
