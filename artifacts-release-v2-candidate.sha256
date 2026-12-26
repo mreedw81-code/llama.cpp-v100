@@ -1,0 +1,3 @@
+a0a834fae133b78c966928ba4ab3a5f8e8188eba425a36b75c3fcb2c30afa79a  build-sm70-cuda126-release-v2/bin/test-backend-ops
+dc8acc8dba598c187030e7099e37c15d3c4f353aaaf7e52a092eff7466db3eed  build-sm70-cuda126-release-v2/bin/libggml-cuda.so.0.27.0
+29a1cc6d7252e78617a8ff78432d43aa2cf676b291ef12b8afa3e3809248b1d9  build-sm70-cuda126-release-v2/bin/libggml.so.0.27.0

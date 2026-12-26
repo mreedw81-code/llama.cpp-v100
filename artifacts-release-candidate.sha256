@@ -1,0 +1,6 @@
+3dc1c9335244963ad0cc605ee9a3abd53a1e58553adab7129906d92a20d6fe36  ggml/src/ggml-cuda/ggml-cuda.cu
+dede1a74e15ca3afbcbbba259413005f44a9df5501afef87ffc3b8ac31864d4b  ggml/src/ggml-cuda/mmq.cu
+ffa78ad090aca91d21c2469e1721b9b2b18a4dc32a5ac38bad7d29c81a0b0da6  ggml/src/ggml-cuda/mmq.cuh
+71017794e14d660cef4348e4051c5a6ae32de1015edb94dd4f48671527135684  ggml/src/ggml-cuda/q4k-skinny.cu
+152721d4bce095a8f30a91621897e530045bb9c0a90a57d1af6ca4bfe81de322  build-sm70-cuda126-release/bin/test-backend-ops
+c7ee230f3f175c05a601ede831b99fb414dd87a98497e259a64f7e37694384e4  build-sm70-cuda126-release/bin/libggml-cuda.so.0.27.0
