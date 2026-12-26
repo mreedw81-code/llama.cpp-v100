@@ -640,8 +640,6 @@ struct llama_meta_device_get_split_state_userdata {
 
 struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const struct ggml_tensor * tensor, void * userdata);
 
-
-
 bool attn_kv_overlap_3card(const llama_hparams & hparams, const llama_model & model, uint32_t il);
 
 struct llama_prec_policy {
@@ -701,19 +699,9 @@ struct llama_model {
 
     std::string name = "n/a";
 
-
-
-
     bool h_nextn_sink_ok = false;
 
-
-
-
     bool draft_ring_ok = false;
-
-
-
-
 
     bool gate_up_fused_swiglu = false;
 
@@ -743,7 +731,6 @@ struct llama_model {
     struct ggml_tensor * output          = nullptr;
     struct ggml_tensor * output_b        = nullptr;
     struct ggml_tensor * output_norm_enc = nullptr;
-
 
     // NVFP4 per-tensor scale2, input_scale for LM head
     struct ggml_tensor * output_s    = nullptr;
@@ -828,7 +815,6 @@ struct llama_model {
     struct ggml_tensor * lilicorr_anchor_out_head     = nullptr;
     struct ggml_tensor * lilicorr_anchor_out_head_b   = nullptr;
 
-
     // unified vector to store target-model extracted layer ids in eagle3, dflash, etc.
     std::vector<int32_t> target_layer_ids;
 
@@ -847,6 +833,13 @@ struct llama_model {
     // list of devices used in this model
     std::vector<llama_device> devices;
 
+    bool single_cell = false;
+    uint32_t full_point = 0;  
+
+    int64_t shared_block(int layer, int expert) const;
+
+    bool open_record();
+
     // for quantize-stats only
     std::vector<std::pair<std::string, struct ggml_tensor *>> tensors_by_name;
 
@@ -856,12 +849,13 @@ struct llama_model {
     // which tensors can be prefetched - driven by TENSOR_READ_LAZY
     std::unordered_set<const ggml_tensor *> can_prefetch;
 
-
-
     std::unique_ptr<llama_ple_reader> ple_reader;
 
     // statically allocated context for assigning
     struct llama_meta_device_get_split_state_userdata get_split_state_ud;
+
+    struct llama_meta_device_get_split_state_userdata domain_split_ud[2]{};
+    bool domain_pipeline = false;
 
     int64_t t_load_us  = 0;
     int64_t t_start_us = 0;
@@ -898,7 +892,6 @@ struct llama_model {
 
     bool has_tensor_overrides() const;
 
-
     bool has_host_tensor_overrides() const;
 
     const struct ggml_tensor * get_tensor(const char * name) const;
@@ -908,11 +901,12 @@ struct llama_model {
 
     ggml_tensor * get_rope_factors(const llama_cparams & cparams, int il) const;
 
-
-
     bool kq_range_mask_supported() const;
 
     llama_memory_i * create_memory(const llama_memory_params & params, const llama_cparams & cparams) const;
+
+    bool expert_store_disabled() const { return params.no_expert_store; }
+    bool mtp_host() const { return params.mtp_host; }  
 
     ggml_cgraph * build_graph(const llm_graph_params & params) const;
 
@@ -965,8 +959,7 @@ struct llama_model_base : public llama_model {
             const LLM_TN_IMPL * tn_src_gate = nullptr, const LLM_TN_IMPL * tn_src_up = nullptr);
 
     // helper: try merged gate_up_exps first, fall back to separate gate and up
-    // when the file ships gate and up separately and the model wants the fused SwiGLU path
-    // (TENSOR_GATE_UP_INTERLEAVE), the two weights are merged into one tensor while loading
+
     void create_tensor_gate_up_exps(llama_layer & layer, int bid, int64_t n_embd_,
                 int64_t n_ff_, int64_t n_expert_, int flags, int flags_extra = 0);
 

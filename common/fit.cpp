@@ -1,4 +1,99 @@
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+
+namespace ggml_domains {
+
+struct device_charge { int id; size_t first, second, scratch; };
+struct budget_row { int id; size_t remaining; };
+struct shortage { int id; size_t needed, available; };
+inline bool admit(const device_charge * plan, size_t ranks, budget_row * rows, size_t count, shortage & error) {
+    error = {-1,0,0};
+    if (!plan || !rows || !ranks || ranks > count) { return false; }
+    const size_t maximum = std::numeric_limits<size_t>::max();
+
+    for (size_t i=0; i<ranks; ++i) {
+        const auto & p=plan[i];
+        if (p.id<0 || !p.first || !p.second || p.first>maximum-p.second || p.first+p.second>maximum-p.scratch) { return false; }
+        for (size_t k=0;k<i;++k) { if(plan[k].id==p.id) { return false; } }
+        const size_t need=p.first+p.second+p.scratch;
+        size_t matches=0;
+        for (size_t j=0;j<count;++j) { if(rows[j].id==p.id) {
+            ++matches;
+            if(rows[j].remaining<need) { error={p.id,need,rows[j].remaining}; return false; }
+        } }
+        if(matches!=1) { return false; }
+    }
+    for(size_t i=0;i<ranks;++i) { for(size_t j=0;j<count;++j) { if(rows[j].id==plan[i].id) {
+        rows[j].remaining-=plan[i].first+plan[i].second+plan[i].scratch;
+    } } }
+    return true;
+}
+
+inline size_t choose_boundary(const size_t * budget, const size_t * fixed, const size_t * costs,
+        size_t layers, size_t ranks, size_t first_width, const size_t * experts = nullptr) {
+    if (!budget || !fixed || !costs || !first_width || first_width>=ranks || layers<2 ||
+            layers>std::numeric_limits<size_t>::max()/ranks) { return 0; }
+    size_t best=0;
+    long double best_stage=std::numeric_limits<long double>::max();
+    long double lowest=2, best_residency=-1;
+    for(size_t cut=1;cut<layers;++cut) {
+        long double peak=0, residency=1, bottleneck=0;
+        for(size_t r=0;r<ranks;++r) {
+            size_t used=fixed[r];
+            if(!budget[r] || used>budget[r]) { peak=2; break; }
+            const size_t begin=r<first_width ? 0 : cut, end=r<first_width ? cut : layers;
+            for(size_t l=begin;l<end;++l) {
+                const size_t bytes=costs[l*ranks+r];
+                if(bytes>budget[r]-used) { peak=2; break; }
+                used+=bytes;
+            }
+            if(peak==2) { break; }
+            if (experts) {
+                long double requested = 0, miss = 0;
+                for (size_t l=begin;l<end;++l) { requested += experts[l*ranks+r]; }
+                if (requested > 0) {
+                    const long double fraction = (budget[r]-used)/requested;
+                    miss = fraction < 1 ? 1 - fraction : 0;
+                    if (fraction < residency) { residency = fraction; }
+                    used += size_t(requested < budget[r]-used ? requested : budget[r]-used);
+                }
+                const size_t width = r < first_width ? first_width : ranks - first_width;
+                const long double stage = (end - begin) * (1 + miss) / width;
+                if (stage > bottleneck) { bottleneck = stage; }
+            }
+            const long double ratio=(long double)used/budget[r];
+            if(ratio>peak) { peak=ratio; }
+        }
+
+        const bool resident = residency == 1, best_resident = best_residency == 1;
+        const bool faster = bottleneck < best_stage || (bottleneck == best_stage &&
+                (residency > best_residency || (residency == best_residency && peak < lowest)));
+        if (peak < 2 && (!best || (resident && !best_resident) || (resident == best_resident && faster))) {
+            best_stage=bottleneck;
+            lowest=peak; best=cut; best_residency=residency;
+        }
+    }
+    return best;
+}
+
+inline int contiguous_owner(const int * members, size_t n, size_t experts, size_t expert) {
+    if(!members || !n || expert>=experts) { return -1; }
+    for(size_t i=0;i<n;++i) {
+        const size_t cap=experts/n+(i<experts%n);
+        if(expert<cap) { return members[i]; }
+        expert-=cap;
+    }
+    return -1;
+}
+}
+
+#include "../src/llama-layer-split.h"
+#include "../src/llama-ext.h"
 #include "fit.h"
+
+#include "admission_gate.h"
+#include "fit-host-account.h"
 
 #include "json.h"
 #include "log.h"
@@ -9,6 +104,7 @@
 #include <array>
 #include <cassert>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <cinttypes>
@@ -30,23 +126,145 @@ class common_params_fit_exception : public std::runtime_error {
     using std::runtime_error::runtime_error;
 };
 
-
-
-
-
 static constexpr int64_t COMMON_FIT_GPU_PAGE = 4096;
 static constexpr int64_t COMMON_FIT_GPU_PTE  = 8;
 
+#include "common.h"
+#include "../ggml/src/ggml-expert-store.h"
+#include <climits>
 
+bool common_interval_check(const std::vector<ggml_backend_dev_t> & physical,
+        const std::vector<common_fit_rank_snapshot> & fixed_entry, const std::vector<common_fit_rank_snapshot> & open_block,
+        const std::vector<size_t> & live_free, const std::vector<size_t> & live_total,
+        int32_t cur_cut, int32_t block_count, int first, int second, uint32_t h_sink_rows,
+        int32_t forced_cut, const std::string & file, std::vector<size_t> & trial_caps, int (&trial_hot)[2],
+        std::string & plan_fail_reason) {
+    auto plan_fail = [&](const std::string & why) {
+        if (plan_fail_reason.empty()) {
+            plan_fail_reason = why;
+        }
+        return false;
+    };
+    auto find_row = [&](const std::vector<common_fit_rank_snapshot> & v, ggml_backend_dev_t dev) -> const common_fit_rank_snapshot * {
+        for (const auto & row : v) {
+            if (row.device == dev) {
+                return &row;
+            }
+        }
+        return nullptr;
+    };
+    bool has_ep_snapshots = (fixed_entry.size() == physical.size() && open_block.size() == physical.size());
+    for (size_t i = 0; has_ep_snapshots && i < physical.size(); ++i) {
+        const auto * h = find_row(fixed_entry, physical[i]);
+        const auto * q = find_row(open_block, physical[i]);
+        if (!h || !q || h->group_index >= 2 || h->expert_count <= 0 || q->expert_count != h->expert_count ||
+                h->all_expert_bytes <= 0 || q->all_expert_bytes <= 0 || h->decode_compute <= 0) {
+            has_ep_snapshots = false;
+        }
+    }
+    if (has_ep_snapshots) {
+        int64_t k_est[2] = { INT32_MAX, INT32_MAX };
+        for (size_t i = 0; i < physical.size(); ++i) {
+            const auto * h = find_row(fixed_entry, physical[i]);
+            k_est[h->group_index] = std::min(k_est[h->group_index], h->expert_count);
+        }
 
+        constexpr uint64_t arena_align_slack   = 96ull << 20;
+        constexpr uint64_t output_extra_margin = 96ull << 20;
 
+        for (int iter = 0; iter < 4; ++iter) {
+            trial_hot[0] = trial_hot[1] = INT32_MAX;
+            for (size_t i = 0; i < physical.size(); ++i) {
+                const auto & h = *find_row(fixed_entry, physical[i]);
+                const auto & q = *find_row(open_block, physical[i]);
+                const uint64_t n_exp = uint64_t(h.expert_count);
+                const uint64_t k_cur = uint64_t(std::min<int64_t>(h.expert_count, std::max<int64_t>(0, k_est[h.group_index])));
+                const uint64_t max_exp = uint64_t(std::max(q.all_expert_bytes, h.all_expert_bytes));
+                const uint64_t cold_bytes = (n_exp - k_cur) * max_exp / n_exp;
+                const uint64_t isl_layers = uint64_t(h.group_index == 0 ? cur_cut : (block_count - cur_cut));
+                const uint64_t isl_width  = uint64_t(h.group_index == 0 ? first : second);
+                const uint64_t layers_per_rank = std::max<uint64_t>(1, isl_layers / std::max<uint64_t>(1, isl_width));
+                const uint64_t base_frame = k_cur >= n_exp ? 0 : (cold_bytes / layers_per_rank) + (16ull << 20);
+                const int64_t common_item = q.sinks;
 
+                uint64_t cap = live_free[i];
+                for (int64_t term : { q.target_compute, h.target_compute, h.draft_weights, h.draft_context,
+                        h.draft_compute, h.sinks, common_item, std::max(q.communication, h.communication) }) {
+                    if (term < 0 || uint64_t(term) >= cap) {
+                        return plan_fail("the compute and communication buffers do not fit into a rank");
+                    }
+                    cap -= uint64_t(term);
+                }
 
+                const uint64_t common_pool = std::min<uint64_t>(544ull << 20,
+                        std::max<uint64_t>(448ull << 20, uint64_t(live_total[i]) / 35ull));
+                const uint64_t page_table_bytes = (cold_bytes / (64ull << 10)) * 8ull + (64ull << 20);
+                const uint64_t spare_record = common_pool +
+                    ((h_sink_rows > 0 && i + 1 == physical.size()) ? output_extra_margin : 0ull);
+                const uint64_t extra_out = page_table_bytes + spare_record + base_frame;
+                if (extra_out >= cap) {
+                    return plan_fail("the scratch area and the runtime headroom do not fit into a rank");
+                }
+                cap -= extra_out;
+                const uint64_t core_mark = uint64_t(q.target_weights + q.target_context) + arena_align_slack;
+                const uint64_t normal_page = uint64_t(h.target_weights + h.target_context) + arena_align_slack;
+                if (cap <= core_mark || cap <= normal_page) {
+                    return plan_fail("the weights and the context of one phase do not fit into the arena");
+                }
+                const uint64_t q_exp_pad = uint64_t(q.all_expert_bytes) + uint64_t(q.all_expert_bytes) / 256;
+                const uint64_t h_exp_pad = uint64_t(h.all_expert_bytes) + uint64_t(h.all_expert_bytes) / 256;
+                const uint64_t shared_record = std::min<uint64_t>(n_exp, (cap - core_mark) * n_exp / q_exp_pad);
+                const uint64_t fixed_frame = std::min<uint64_t>(n_exp, (cap - normal_page) * n_exp / h_exp_pad);
+                trial_hot[h.group_index] = std::min<int>(trial_hot[h.group_index], int(std::min(shared_record, fixed_frame)));
+                trial_caps[i] = size_t(cap);
+            }
+            k_est[0] = trial_hot[0];
+            k_est[1] = trial_hot[1];
+        }
+
+        if (trial_hot[0] <= 0 || trial_hot[1] <= 0) {
+            return plan_fail("the expert hot set does not fit into the arena of either device set");
+        }
+
+        if (forced_cut > 0 && int64_t(std::min(trial_hot[0], trial_hot[1])) * 5 < fixed_entry[0].expert_count * 3) {
+            return plan_fail("the requested layer cut leaves one device set with too few hot experts");
+        }
+
+        for (size_t i = 0; i < physical.size(); ++i) {
+            const auto & h = *find_row(fixed_entry, physical[i]);
+            const auto & q = *find_row(open_block, physical[i]);
+            const uint64_t n_exp = uint64_t(h.expert_count);
+            const uint64_t k_fin = uint64_t(trial_hot[h.group_index]);
+            const uint64_t q_exp_pad = uint64_t(q.all_expert_bytes) + uint64_t(q.all_expert_bytes) / 256;
+            const uint64_t h_exp_pad = uint64_t(h.all_expert_bytes) + uint64_t(h.all_expert_bytes) / 256;
+            const uint64_t other_field = uint64_t(q.target_weights + q.target_context) +
+                    (k_fin * q_exp_pad + n_exp - 1) / n_exp + arena_align_slack;
+            const uint64_t ready_sample = uint64_t(h.target_weights + h.target_context) +
+                    (k_fin * h_exp_pad + n_exp - 1) / n_exp + arena_align_slack;
+            trial_caps[i] = size_t(std::min<uint64_t>(trial_caps[i], std::max(other_field, ready_sample)));
+        }
+
+        ggml_expert_store_set_hot_limit(trial_hot[0], trial_hot[1], cur_cut);
+    } else {
+
+        const auto total_model_bytes = common_file_extent(file);
+        const uint64_t est_rank_arena = (total_model_bytes * 3 / (2 * physical.size())) + (768ull << 20);
+        constexpr uint64_t min_free_keep = 2048ull << 20;
+        for (size_t i = 0; i < physical.size(); ++i) {
+            if (live_free[i] <= min_free_keep + (256ull << 20)) {
+                return plan_fail("a device does not have enough free VRAM left for the resident layout");
+            }
+            trial_caps[i] = size_t(std::min<uint64_t>(est_rank_arena, live_free[i] - min_free_keep));
+        }
+        ggml_expert_store_set_hot_limit(-1, -1, 0);
+    }
+
+    return true;
+}
 
 static bool common_buft_is_host_memory(ggml_backend_buffer_type_t buft) {
     return ggml_backend_buft_is_host(buft) || ggml_backend_buft_is_device_mapped(buft);
 }
-
 
 static ggml_backend_buffer_type_t common_dev_mapped_buft(ggml_backend_dev_t dev) {
     ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
@@ -69,8 +287,6 @@ static ggml_backend_buffer_type_t common_dev_mapped_buft(ggml_backend_dev_t dev)
     return nullptr;
 }
 
-
-
 static bool common_buft_is_device_expert(ggml_backend_buffer_type_t buft) {
     ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
     if (dev == nullptr) {
@@ -85,9 +301,6 @@ static bool common_buft_is_device_expert(ggml_backend_buffer_type_t buft) {
         ggml_backend_reg_get_proc_address(reg, "ggml_backend_buft_is_device_expert");
     return is_expert != nullptr && is_expert(buft);
 }
-
-
-
 
 static ggml_backend_buffer_type_t common_dev_expert_buft(ggml_backend_dev_t dev) {
     ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
@@ -110,8 +323,6 @@ static ggml_backend_buffer_type_t common_dev_expert_buft(ggml_backend_dev_t dev)
     return nullptr;
 }
 
-
-
 static void common_expert_reset_allocation(ggml_backend_buffer_type_t buft) {
     ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
     if (dev == nullptr) {
@@ -128,10 +339,6 @@ static void common_expert_reset_allocation(ggml_backend_buffer_type_t buft) {
         reset(buft);
     }
 }
-
-
-
-
 
 static void common_comm_memory_reset(ggml_backend_dev_t dev) {
     ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
@@ -155,10 +362,6 @@ static int64_t common_comm_memory(ggml_backend_dev_t dev) {
     return mem != nullptr ? (int64_t) mem(dev) : 0;
 }
 
-
-
-
-
 static void common_expert_device_ready(ggml_backend_buffer_type_t buft) {
     ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
     if (dev == nullptr) {
@@ -176,8 +379,37 @@ static void common_expert_device_ready(ggml_backend_buffer_type_t buft) {
     }
 }
 
+static thread_local bool local_scope = false;
+static thread_local std::vector<common_fit_rank_snapshot> * rank_snapshot_output = nullptr;
+void common_fit_rank_snapshot_sink(std::vector<common_fit_rank_snapshot> * sink) {
+    rank_snapshot_output = sink;
+    if (sink) sink->clear();
+}
 
-static void common_expert_set_budget(ggml_backend_buffer_type_t buft, size_t slot_bytes, size_t stage_bytes) {
+void common_fit_set_local_scope(bool enabled) {
+    local_scope = enabled;
+}
+
+static bool common_fit_uses_full_budget(void) {
+    if (local_scope) return false;
+
+    return true;
+}
+
+static size_t spare_bytes(size_t first_range) {
+    const size_t pct = (size_t) ((double) first_range * 0.005);
+    const size_t floor_bytes = (size_t) (8 * 1024 * 1024);
+    return std::max(pct, floor_bytes);
+}
+
+static size_t common_expert_workspace_size(size_t first_range, size_t reserve_margin) {
+    const size_t align = 4096;  
+    const size_t bytes = first_range + reserve_margin;
+    return (bytes + align - 1) / align * align;
+}
+
+static void set_limit(ggml_backend_buffer_type_t buft, size_t slot_bytes, size_t stage_bytes,
+        size_t first_range) {
     ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
     if (dev == nullptr) {
         return;
@@ -186,15 +418,13 @@ static void common_expert_set_budget(ggml_backend_buffer_type_t buft, size_t slo
     if (reg == nullptr) {
         return;
     }
-    typedef void (*ggml_backend_expert_set_budget_t)(ggml_backend_buffer_type_t, size_t, size_t);
+    typedef void (*ggml_backend_expert_set_budget_t)(ggml_backend_buffer_type_t, size_t, size_t, size_t);
     auto set_budget = (ggml_backend_expert_set_budget_t)
         ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_expert_set_budget");
     if (set_budget != nullptr) {
-        set_budget(buft, slot_bytes, stage_bytes);
+        set_budget(buft, slot_bytes, stage_bytes, first_range);
     }
 }
-
-
 
 static bool common_expert_get_allocation(ggml_backend_buffer_type_t buft, size_t * slot_bytes, size_t * host_bytes, size_t * stage_bytes) {
     ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
@@ -211,8 +441,6 @@ static bool common_expert_get_allocation(ggml_backend_buffer_type_t buft, size_t
     return get_alloc != nullptr && get_alloc(buft, slot_bytes, host_bytes, stage_bytes);
 }
 
-
-
 struct common_expert_tensor {
     int        layer      = -1;
     int64_t    expert_base = 0;
@@ -221,14 +449,8 @@ struct common_expert_tensor {
     ggml_type  type       = GGML_TYPE_COUNT;
     int64_t    ne0        = 0;
 
-
-
     int        kind       = -1;
 };
-
-
-
-
 
 static int common_expert_tensor_layer(const std::string & name) {
     const size_t pos = name.find("blk.");
@@ -246,10 +468,6 @@ static int common_expert_tensor_layer(const std::string & name) {
     }
     return layer;
 }
-
-
-
-
 
 static bool common_expert_plan(ggml_backend_buffer_type_t buft,
         const std::vector<common_expert_tensor> & tensors, size_t slot_budget,
@@ -305,34 +523,6 @@ static bool common_expert_plan(ggml_backend_buffer_type_t buft,
     return true;
 }
 
-
-
-
-
-
-
-
-
-
-
-
-static const double COMMON_EXPERT_STATIC_STAGING_MIN_SHARE = 0.9;
-
-static bool common_expert_static_staging_enabled(double routed_share) {
-    return routed_share < 0.0 || routed_share >= COMMON_EXPERT_STATIC_STAGING_MIN_SHARE;
-}
-
-
-static void common_expert_log_static_staging(const char * func, double routed_share) {
-    const bool on = common_expert_static_staging_enabled(routed_share);
-    LOG_TRC("%s: prefill staging: static whole-complement DMA (routed share %.2f %s %.2f)\n",
-            func, routed_share < 0.0 ? 1.0 : routed_share, on ? ">=" : "<",
-            COMMON_EXPERT_STATIC_STAGING_MIN_SHARE);
-}
-
-
-
-
 static void common_expert_record_plan(ggml_backend_buffer_type_t buft, size_t slot_bytes, size_t host_bytes) {
     ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
     if (dev == nullptr) {
@@ -350,14 +540,29 @@ static void common_expert_record_plan(ggml_backend_buffer_type_t buft, size_t sl
     }
 }
 
+struct common_fit_fixed_tensor {
+    std::string name;
+    std::string buft;
+    int64_t     bytes = 0;
+    int         layer = -1;
+};
 
-
+ static int common_fit_tensor_layer(const std::string & name) {
+    int layer = -1;
+    if (sscanf(name.c_str(), "blk.%d.", &layer) == 1) {
+        return layer;
+    }
+    return -1;
+}
 
 static void common_fit_host_fixed(ggml_backend_dev_t dev, const llama_model * model,
         const llama_context * ctx, const llama_context * ctx_dft,
-        int64_t * mapped, int64_t * pinned) {
+        int64_t * mapped, int64_t * pinned,
+        std::vector<common_fit_fixed_tensor> * breakdown = nullptr) {
     *mapped = 0;
     *pinned = 0;
+
+    const bool breakdown_on = breakdown != nullptr;
 
     if (model != nullptr) {
         for (const auto & kv : llama_internal_get_tensor_map(model)) {
@@ -369,7 +574,18 @@ static void common_fit_host_fixed(ggml_backend_dev_t dev, const llama_model * mo
                 continue;
             }
             if (t->buffer != nullptr && ggml_backend_buft_is_device_mapped(ggml_backend_buffer_get_type(t->buffer))) {
-                *mapped += (int64_t) ggml_nbytes(t);
+                const int64_t nbytes = (int64_t) ggml_nbytes(t);
+                *mapped += nbytes;
+                if (breakdown_on) {
+                    common_fit_fixed_tensor item;
+                    item.name  = kv.first;
+                    item.buft  = ggml_backend_buft_name(ggml_backend_buffer_get_type(t->buffer));
+                    item.bytes = nbytes;
+                    item.layer = common_fit_tensor_layer(kv.first);
+                    breakdown->push_back(item);
+                    LOG_INF("%s: host fixed mapped: tensor %s (layer %d), %.1f MiB, buffer %s\n",
+                            __func__, item.name.c_str(), item.layer, (double) nbytes/1048576.0, item.buft.c_str());
+                }
             }
         }
     }
@@ -384,17 +600,59 @@ static void common_fit_host_fixed(ggml_backend_dev_t dev, const llama_model * mo
         }
         for (const auto & [buft, data] : llama_get_memory_breakdown(c)) {
             if (buft == pinned_buft) {
+
                 *pinned += (int64_t) (data.context + data.compute);
+                if (breakdown_on) {
+                    common_fit_fixed_tensor item;
+                    item.name  = c == ctx ? "<ctx main>" : "<ctx dft>";
+                    item.buft  = ggml_backend_buft_name(buft);
+                    item.bytes = (int64_t) (data.context + data.compute);
+                    breakdown->push_back(item);
+                    LOG_INF("%s: host fixed pinned: %s, context %.1f MiB, compute %.1f MiB (buffer %s)\n",
+                            __func__, item.name.c_str(), (double) data.context/1048576.0,
+                            (double) data.compute/1048576.0, item.buft.c_str());
+                }
             }
         }
     }
+    if (breakdown_on) {
+        LOG_INF("%s: host fixed total: mapped %.1f MiB, pinned %.1f MiB (%zu contributions)\n",
+                __func__, (double) *mapped/1048576.0, (double) *pinned/1048576.0, breakdown->size());
+    }
 }
 
+static int64_t extra_bytes(const llama_model * model, const llama_model * model_extra) {
+    if (model_extra == nullptr) {
+        return 0;
+    }
+    const int n_layer = (int) llama_model_n_layer(model_extra);
+    const auto & map_main = llama_internal_get_tensor_map(model);
+    const auto & map_extra = llama_internal_get_tensor_map(model_extra);
 
-
-
-
-
+    int64_t bytes = 0;
+    for (const auto & kv : map_extra) {
+        const ggml_tensor * t = kv.second;
+        if (t == nullptr || t->view_src != nullptr || ggml_nelements(t) == 0) {
+            continue;
+        }
+        bool aliased = false;
+        for (const auto & kv_main : map_main) {
+            if (kv_main.first == kv.first && kv_main.second == t) {
+                aliased = true;
+                break;
+            }
+        }
+        if (aliased) {
+            continue;
+        }
+        int layer = -1;
+        if (sscanf(kv.first.c_str(), "blk.%d.", &layer) == 1 && layer < n_layer) {
+            continue;
+        }
+        bytes += (int64_t) ggml_nbytes(t);
+    }
+    return bytes;
+}
 
 static void common_fit_ple_bytes(const llama_model * model, int64_t * ple_bytes, int64_t * embd_bytes) {
     *ple_bytes  = 0;
@@ -414,8 +672,6 @@ static void common_fit_ple_bytes(const llama_model * model, int64_t * ple_bytes,
     }
 }
 
-
-
 static std::string common_fit_host_nodes_per_node(const int64_t * node_bytes, const int64_t * node_avail,
         const int * node_ids, size_t n_nodes, int64_t MiB) {
     std::string per_node;
@@ -432,21 +688,6 @@ static std::string common_fit_host_nodes_per_node(const int64_t * node_bytes, co
     }
     return per_node;
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 static int common_expert_check_host_nodes(
         const std::vector<ggml_backend_dev_t> & devs,
@@ -480,13 +721,6 @@ static int common_expert_check_host_nodes(
     return check(seq_dev.data(), seq_size.data(), seq_dev.size(), fixed_mapped, fixed_pinned,
         node_bytes, node_avail, node_ids, n_nodes, fail_node, fail_bytes, fail_avail, ple_host_read ? 1 : 0);
 }
-
-
-
-
-
-
-
 
 static int common_expert_host_nodes_fit_query(
         const std::vector<ggml_backend_dev_t> & devs,
@@ -528,9 +762,6 @@ static int common_expert_host_nodes_fit_query(
         node_need, node_avail, node_free, node_ids, n_nodes);
 }
 
-
-
-
 static int64_t common_fit_process_anon_bytes() {
 #if defined(__linux__)
     FILE * f = fopen("/proc/self/status", "r");
@@ -553,21 +784,91 @@ static int64_t common_fit_process_anon_bytes() {
 #endif
 }
 
+static void check_limit(
+        const char * func,
+        int64_t arena_total, int64_t mapped, int64_t pinned,
+        const char * what) {
+    constexpr int64_t MiB = 1024*1024;
 
+    const common_admission_paths paths;
+    const common_admission_supply supply = common_admission_probe(paths);
+    const common_admission_config   config = common_admission_config_from_env();
 
+    common_admission_demand demand;
+    demand.committed_bytes = (uint64_t) (arena_total + mapped + pinned);
+
+    demand.resident_bytes   = (uint64_t) (mapped > 0 ? mapped : 0);
+    demand.transient        = 0;
+
+    const common_admission_result result = common_admission_check(supply, demand, config);
+
+    LOG_INF("%s: the host memory gate of %s: %s\n", func, what,
+        common_admission_detail(supply, result).c_str());
+
+    if (result.verdict == COMMON_ADMISSION_ADMIT) {
+        return;
+    }
+
+    std::string msg = "the host memory gate refuses " + std::string(what) + ": ";
+    msg += result.detail;
+    msg += "; ";
+    msg += common_admission_detail(supply, result);
+    if (result.verdict == COMMON_ADMISSION_DEGRADE) {
+        msg += "; " + std::to_string((result.shed_bytes + MiB - 1)/MiB) +
+            " MiB have to move to the disk tier (use --expert-disk-gib with a routing profile)";
+    }
+    msg += "; reduce the context size, use more devices, use a lower quantization"
+           " or free the memory of the machine";
+    throw std::runtime_error(msg);
+}
+
+struct common_fit_host_budget {
+    bool        admits  = false;  
+    uint64_t    demand  = 0;      
+    uint64_t    usable  = 0;      
+    uint64_t    deficit = 0;      
+    std::string detail;           
+};
+
+static common_fit_host_budget common_fit_host_budget_of(
+        int64_t arena_total, int64_t mapped, int64_t pinned) {
+    common_fit_host_budget budget;
+
+    const common_admission_paths paths;
+    const common_admission_supply supply = common_admission_probe(paths);
+    const common_admission_config   config = common_admission_config_from_env();
+
+    common_admission_demand demand;
+    demand.committed_bytes = (uint64_t) (arena_total + mapped + pinned);
+    demand.resident_bytes   = (uint64_t) (mapped > 0 ? mapped : 0);
+    demand.transient        = 0;
+
+    const common_admission_result result = common_admission_check(supply, demand, config);
+
+    budget.admits  = result.verdict == COMMON_ADMISSION_ADMIT;
+    budget.demand  = result.demand;
+    budget.usable  = result.usable;
+    budget.deficit = result.deficit;
+    budget.detail  = common_admission_detail(supply, result);
+    return budget;
+}
 
 static bool common_fit_ple_host_read(
         llama_model_params * mparams,
         const std::vector<ggml_backend_dev_t> & devs,
         const std::vector<int> & seq_dev,
         const std::vector<size_t> & seq_size,
+        int64_t arena_total,
         int64_t * fixed_mapped, int64_t fixed_pinned,
-        int64_t ple_bytes, int64_t embd_bytes, int32_t cache_ram_mib) {
+        int64_t ple_bytes, int64_t embd_bytes, int32_t cache_ram_mib,
+        bool decide_only = false) {
     constexpr int64_t MiB = 1024*1024;
 
     if (ple_bytes <= 0) {
         return false;
     }
+
+    const int64_t fixed_mapped_in = *fixed_mapped;
 
     constexpr size_t max_nodes = 64;
     int64_t node_need [max_nodes] = {};
@@ -576,18 +877,33 @@ static bool common_fit_ple_host_read(
     int     node_ids [max_nodes] = {};
     size_t  n_nodes = max_nodes;
 
+    const char * ple_move_reason = "pinned host memory";
 
     const int fits = common_expert_host_nodes_fit_query(devs, seq_dev, seq_size,
         *fixed_mapped + embd_bytes, fixed_pinned, node_need, node_avail, node_free, node_ids, &n_nodes);
     if (fits != 0) {
 
-        return false;
+        const common_fit_host_budget with_table = common_fit_host_budget_of(
+            arena_total, *fixed_mapped + embd_bytes, fixed_pinned);
+        if (with_table.admits) {
+            return false;
+        }
+        const common_fit_host_budget without_table = common_fit_host_budget_of(
+            arena_total, *fixed_mapped + embd_bytes - ple_bytes, fixed_pinned);
+        if (!without_table.admits) {
+            LOG_INF("%s: the n-gram table stays in the model file: the placement does not fit into the host memory budget of the machine with or without it (%s)\n",
+                __func__, with_table.detail.c_str());
+            return false;
+        }
+        LOG_INF("%s: the n-gram table (%.0f MiB) does not fit into the host memory budget of the machine: %s; without the table the placement fits (%llu bytes of new memory, %llu usable bytes), so the table stays in the model file and is read row by row\n",
+            __func__, (double) ple_bytes/MiB, with_table.detail.c_str(),
+            (unsigned long long) without_table.demand, (unsigned long long) without_table.usable);
+
+        ple_move_reason = "host memory budget of the machine";
     }
 
     mparams->ple_host_read = true;
     *fixed_mapped = *fixed_mapped - ple_bytes + embd_bytes;
-
-
 
     std::string per_node;
     for (size_t n = 0; n < n_nodes; n++) {
@@ -600,27 +916,44 @@ static bool common_fit_ple_host_read(
         per_node = "no NUMA node";
     }
 
-    LOG_INF("%s: the n-gram table (%.0f MiB) does not fit into the pinned host memory: the placement of one node per device needs %s; the table stays in the model file and is read row by row\n",
-        __func__, (double) ple_bytes/MiB, per_node.c_str());
-
-
-
-
-
-
-
-
-
+    LOG_INF("%s: the n-gram table (%.0f MiB) does not fit into the %s: the placement of one node per device needs %s; the table stays in the model file and is read row by row\n",
+        __func__, (double) ple_bytes/MiB, ple_move_reason, per_node.c_str());
 
     int64_t need_total = 0;
     int64_t free_total = 0;
     for (size_t n = 0; n < n_nodes; n++) {
         need_total += node_need[n];
 
-
         free_total += node_free[n] >= 0 ? node_free[n] : node_avail[n];
     }
     need_total -= ple_bytes;
+
+    {
+        int64_t node_sum = 0;
+        for (size_t n = 0; n < n_nodes; n++) {
+            node_sum += node_need[n];
+        }
+        const int64_t expected = common_fit_host_demand(arena_total, fixed_mapped_in + embd_bytes - ple_bytes, fixed_pinned);
+        if (node_sum <= 0) {
+
+            LOG_WRN("%s: the NUMA nodes could not take the expert arenas (%s MiB), the host memory of the placement is not accounted for\n",
+                __func__, std::to_string(arena_total/MiB).c_str());
+        } else if (need_total != expected) {
+            throw std::runtime_error(
+                "expert store host complement: the host memory accounting does not add up: the nodes need " +
+                std::to_string(need_total/MiB) + " MiB, but the expert arenas (" + std::to_string(arena_total/MiB) +
+                " MiB), the mapped weights (" + std::to_string(fixed_mapped_in/MiB) + " MiB), the embedding (" +
+                std::to_string(embd_bytes/MiB) + " MiB), the pinned buffers (" + std::to_string(fixed_pinned/MiB) +
+                " MiB) and the n-gram table (" + std::to_string(ple_bytes/MiB) + " MiB) add up to " +
+                std::to_string(expected/MiB) + " MiB; abort");
+        }
+    }
+
+    if (decide_only) {
+
+        return true;
+    }
+
     const int64_t anon      = common_fit_process_anon_bytes();
     const int64_t cache_ram = cache_ram_mib > 0 ? (int64_t) cache_ram_mib * MiB : 0;
     const int64_t row_cache = 0;
@@ -633,16 +966,12 @@ static bool common_fit_ple_host_read(
         LOG_WRN("%s: the prompt cache has no limit, it can take the memory the nodes have left\n", __func__);
     } else if (slack >= 0 && cache_ram > slack) {
 
-
-
-
         LOG_WRN("%s: the prompt cache of the server can take %.0f MiB, but the nodes have only %.0f MiB left for it: lower --cache-ram\n",
             __func__, (double) cache_ram/MiB, (double) slack/MiB);
     }
     if (slack < 0) {
         LOG_WRN("%s: the host memory of the nodes is %.0f MiB short of what the model needs on top of the pinned host memory\n",
             __func__, (double) (-slack)/MiB);
-
 
         if (slack < -(int64_t) (4*1024*1024*1024ll)) {
             throw std::runtime_error(
@@ -657,8 +986,6 @@ static bool common_fit_ple_host_read(
     return true;
 }
 
-
-
 static void collect_device_memory_breakdown(
         const llama_model * model, const llama_context * ctx, std::vector<llama_device_memory_data> & ret) {
     const size_t nd = llama_model_n_devices(model);
@@ -668,9 +995,6 @@ static void collect_device_memory_breakdown(
 
     for (const auto & [buft, mb] : memory_breakdown) {
         if (common_buft_is_device_expert(buft)) {
-
-
-
 
             size_t slot_bytes = 0;
             size_t host_bytes = 0;
@@ -690,6 +1014,8 @@ static void collect_device_memory_breakdown(
                 ret.back().mb.model   += mb.model;
                 ret.back().mb.context += mb.context;
                 ret.back().mb.compute += mb.compute;
+                ret.back().mb.compute_prefill += mb.compute_prefill;
+                ret.back().mb.compute_decode  += mb.compute_decode;
             }
             continue;
         }
@@ -698,6 +1024,8 @@ static void collect_device_memory_breakdown(
             ret.back().mb.model   += mb.model;
             ret.back().mb.context += mb.context;
             ret.back().mb.compute += mb.compute;
+            ret.back().mb.compute_prefill += mb.compute_prefill;
+            ret.back().mb.compute_decode  += mb.compute_decode;
             continue;
         }
 
@@ -710,13 +1038,16 @@ static void collect_device_memory_breakdown(
                 ret[i].mb.model   += mb.model;
                 ret[i].mb.context += mb.context;
                 ret[i].mb.compute += mb.compute;
+
+                ret[i].mb.compute_prefill += mb.compute_prefill;
+                ret[i].mb.compute_decode  += mb.compute_decode;
                 break;
             }
         }
     }
 }
 
-static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
+ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
         const char * path_model,
         const llama_model_params * mparams,
         const llama_context_params * cparams,
@@ -730,8 +1061,7 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
         const common_fit_extra_model * extra = nullptr,
         std::vector<llama_device_memory_data> * extra_mem = nullptr,
         std::vector<ggml_backend_dev_t> * extra_devs = nullptr,
-        int64_t * host_fixed_mapped = nullptr, int64_t * host_fixed_pinned = nullptr,
-        int64_t * ple_bytes = nullptr, int64_t * embd_bytes = nullptr) {
+        common_fit_host_account * account = nullptr) {
     struct user_data_t {
         struct {
             ggml_log_callback callback;
@@ -770,23 +1100,44 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
     std::vector<llama_device_memory_data> ret(nd + 1);
 
     collect_device_memory_breakdown(model, ctx, ret);
+    if (rank_snapshot_output && mparams_copy.split_mode == LLAMA_SPLIT_MODE_LAYER) {
+        rank_snapshot_output->clear();
+        const auto breakdown = llama_get_memory_breakdown(ctx);
+        const int64_t n_exp = llama_model_n_expert(model);
+        for (size_t i = 0; i < nd; ++i) {
+            auto dev = llama_model_get_device(model, i);
+            size_t free = 0, total = 0;
+            ggml_backend_dev_memory(dev, &free, &total);
+            int64_t fixed = 0;
+            int64_t expert_bytes = 0;
+            for (const auto & entry : breakdown) {
+                const auto buft = entry.first;
+                if (ggml_backend_buft_get_device(buft) == dev) {
+                    if (common_buft_is_device_expert(buft)) {
+                        expert_bytes += int64_t(entry.second.model);
+                    } else if (!common_buft_is_host_memory(buft)) {
+                        fixed += int64_t(entry.second.model);
+                    }
+                }
+            }
 
-
+            rank_snapshot_output->push_back({dev, size_t(-1), int64_t(free), fixed,
+                    int64_t(ret[i].mb.context), int64_t(ret[i].mb.compute), 0, 0, 0, 0, common_comm_memory(dev),
+                    int64_t(ret[i].mb.compute_decode), expert_bytes, n_exp});
+        }
+    }
 
     int64_t fixed_mapped = 0;
     int64_t fixed_pinned = 0;
-    if (host_fixed_mapped != nullptr && host_fixed_pinned != nullptr) {
+    std::vector<common_fit_fixed_tensor> breakdown;
+    if (account != nullptr) {
         common_fit_host_fixed(llama_model_get_device(model, 0), model, ctx, nullptr,
-            &fixed_mapped, &fixed_pinned);
+            &fixed_mapped, &fixed_pinned, &breakdown);
     }
 
-
-
-
-
-    if (ple_bytes != nullptr && embd_bytes != nullptr) {
-        common_fit_ple_bytes(model, ple_bytes, embd_bytes);
-    }
+    int64_t ple_bytes  = 0;
+    int64_t embd_bytes = 0;
+    common_fit_ple_bytes(model, &ple_bytes, &embd_bytes);
 
     {
         ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
@@ -840,10 +1191,6 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
 
     if (expert_tensors != nullptr) {
 
-
-
-
-
         expert_tensors->clear();
         for (const auto & [name, t] : llama_internal_get_tensor_map(model)) {
             if (t == nullptr || (t->flags & GGML_TENSOR_FLAG_EXPERT) == 0) {
@@ -863,14 +1210,6 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
         }
     }
 
-
-
-
-
-
-
-
-
     if (extra != nullptr && extra_mem != nullptr) {
         llama_model_params mparams_extra = *extra->mparams;
         mparams_extra.no_alloc      = true;
@@ -884,13 +1223,7 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
             throw std::runtime_error(std::string("failed to load the extra model '") + extra->path_model + "'");
         }
 
-
-
-
         extra->cparams->ctx_other = ctx;
-
-
-
 
         if (extra->h_sink_rows > 0) {
             extra->cparams->n_h_sink_rows = extra->h_sink_rows;
@@ -909,39 +1242,60 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
 
         collect_device_memory_breakdown(model_extra, ctx_extra, ret_extra);
 
-
-
-        if (host_fixed_pinned != nullptr) {
+        if (account != nullptr) {
             int64_t draft_mapped = 0;
             int64_t draft_pinned = 0;
             common_fit_host_fixed(llama_model_get_device(model_extra, 0), model_extra, ctx_extra,
                 nullptr, &draft_mapped, &draft_pinned);
             fixed_pinned += draft_pinned;
+            if (extra->mtp_host) {
+                fixed_pinned += extra_bytes(model, model_extra);
+            }
         }
-
-
 
         {
             const size_t sink_row = (size_t) llama_model_n_embd(model) * sizeof(float);
 
             if (extra->dflash_sink) {
                 const uint32_t n_lids = llama_model_target_layer_ids_n(model_extra);
-                if (n_lids > 0) {
-
-
-
-
-                    ret      [0].mb.context += sink_row * n_lids * cparams->n_batch;
-                    ret_extra[0].mb.context += sink_row * n_lids * extra->cparams->n_ubatch;
+                const bool layer_moe = hp_n_expert > 0 && mparams->split_mode == LLAMA_SPLIT_MODE_LAYER;
+                if (layer_moe) {
+                    try {
+                        const auto * ids = llama_model_target_layer_ids(model_extra);
+                        if (ids == nullptr || n_lids == 0 || std::any_of(ids, ids + n_lids, [&](int32_t id) {
+                                return id < 0 || id >= llama_model_n_layer(model);
+                            })) {
+                            throw std::runtime_error("DFlash: invalid target layer IDs for memory fit");
+                        }
+                        std::vector<uint32_t> layers(ids, ids + n_lids);
+                        for (auto layer : layers) {
+                            llama_set_embeddings_layer_inp(ctx, layer, true);
+                        }
+                        if (!llama_enable_layer_inp_sink(ctx, layers.data(), n_lids)) {
+                            throw std::runtime_error("DFlash: could not model target layer input sink");
+                        }
+                        llama_reserve(ctx);
+                        std::vector<llama_device_memory_data> with_sink(nd + 1);
+                        collect_device_memory_breakdown(model, ctx, with_sink);
+                        for (size_t i = 0; i < ret.size(); ++i) {
+                            ret[i].mb = with_sink[i].mb;
+                        }
+                    } catch (...) {
+                        llama_free(ctx_extra);
+                        llama_model_free(model_extra);
+                        llama_free(ctx);
+                        llama_model_free(model);
+                        extra->cparams->ctx_other = nullptr;
+                        llama_log_set(ud.original_logger.callback, ud.original_logger.user_data);
+                        throw;
+                    }
+                } else {
+                    ret[0].mb.context += sink_row * n_lids * cparams->n_batch;
                 }
+                ret_extra[0].mb.context += sink_row * n_lids * extra->cparams->n_ubatch;
             }
 
             if (extra->h_sink_rows > 0) {
-
-
-
-
-
 
                 const size_t row = (size_t) llama_model_n_embd_out(model) * sizeof(float);
                 ret[nd > 0 ? nd - 1 : 0].mb.context +=
@@ -965,9 +1319,18 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
 
         extra->cparams->ctx_other = nullptr;
     }
-    if (host_fixed_mapped != nullptr && host_fixed_pinned != nullptr) {
-        *host_fixed_mapped = fixed_mapped;
-        *host_fixed_pinned = fixed_pinned;
+    if (account != nullptr) {
+        account->mapped = fixed_mapped;
+        account->pinned = fixed_pinned;
+        account->ple    = ple_bytes;
+        account->embd   = embd_bytes;
+        account->valid  = true;
+
+        LOG_TRC("%s: host fixed measurement #%llu: the plan has n_gpu_layers %d, placement %s, mapped %.1f MiB, pinned %.1f MiB, n-gram table %.1f MiB, embedding %.1f MiB\n",
+                __func__, (unsigned long long) account->id, mparams_copy.n_gpu_layers,
+                account->placement.empty() ? "none" : account->placement.c_str(),
+                (double) fixed_mapped/1048576.0, (double) fixed_pinned/1048576.0,
+                (double) ple_bytes/1048576.0, (double) embd_bytes/1048576.0);
     }
     llama_free(ctx);
     llama_model_free(model);
@@ -1000,12 +1363,6 @@ common_device_memory_data_vec common_get_device_memory_data(
     return ret;
 }
 
-
-
-
-
-
-
 void common_fit_log_memory_stage(const struct llama_model * model, const char * stage) {
     if (model == nullptr || stage == nullptr) {
         common_fit_log_memory_stage_devs(nullptr, 0, nullptr);
@@ -1016,8 +1373,6 @@ void common_fit_log_memory_stage(const struct llama_model * model, const char * 
     if (nd <= 0) {
         return;
     }
-
-
 
     std::vector<ggml_backend_dev_t> devs;
     for (int i = 0; i < nd; i++) {
@@ -1033,20 +1388,10 @@ void common_fit_log_memory_stage(const struct llama_model * model, const char * 
     common_fit_log_memory_stage_devs(devs.data(), (int) devs.size(), stage);
 }
 
-
-
-
-
-
-
-
-
 void common_fit_log_host_resident_pools(const struct llama_model * model) {
     if (model == nullptr) {
         return;
     }
-
-
 
     std::vector<ggml_backend_dev_t> devs;
     const int nd = llama_model_n_devices(model);
@@ -1095,7 +1440,6 @@ void common_fit_log_memory_stage_devs(struct ggml_backend_device ** devs, int nd
         return;
     }
 
-
     if (nd <= 0 || common_log_get_verbosity_thold() < LOG_LEVEL_TRACE) {
         return;
     }
@@ -1128,13 +1472,7 @@ void common_fit_log_memory_stage_devs(struct ggml_backend_device ** devs, int nd
     prev_free = std::move(cur_free);
 }
 
-
-
-
-
-
-
-static void common_fit_ep(
+ static void common_fit_ep(
         const char * path_model, struct llama_model_params * mparams, struct llama_context_params * cparams,
         const size_t * margins_raw, bool margins_set, enum ggml_log_level log_level,
         int32_t cache_ram_mib, const common_fit_extra_model * extra) {
@@ -1149,28 +1487,46 @@ static void common_fit_ep(
         throw common_params_fit_exception("failed to load model");
     }
 
-
-
     const int hp_neu = llama_model_n_expert_used(model);
 
-
+    struct domain_range { ggml_backend_dev_t dev; size_t first, count; size_t index; };
+    std::vector<domain_range> rank_rows;
     std::vector<ggml_backend_dev_t> simple_devs;
-    if (llama_model_n_devices(model) == 1 && ggml_backend_dev_is_meta(llama_model_get_device(model, 0))) {
-        ggml_backend_dev_t meta_dev = llama_model_get_device(model, 0);
-        const size_t ns = ggml_backend_meta_dev_n_devs(meta_dev);
-        for (size_t j = 0; j < ns; j++) {
+    for (int32_t i = 0; i < llama_model_n_devices(model); ++i) {
+        auto meta_dev = llama_model_get_device(model, i);
+        if (!ggml_backend_dev_is_meta(meta_dev)) {
+            llama_model_free(model);
+            throw common_params_fit_exception("expert parallel fit requires Meta groups");
+        }
+        const size_t width = ggml_backend_meta_dev_n_devs(meta_dev);
+        rank_rows.push_back({meta_dev, simple_devs.size(), width, size_t(i)});
+        for (size_t j = 0; j < width; ++j) {
             simple_devs.push_back(ggml_backend_meta_dev_simple_dev(meta_dev, j));
         }
     }
+
+    auto tensor_domain = [&](const ggml_tensor * t) -> domain_range {
+        if (rank_rows.size() == 1) { return rank_rows.front(); }
+        if (t->buffer) {
+            auto dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(t->buffer));
+            for (const auto & group_index : rank_rows) { if (group_index.dev == dev) { return group_index; } }
+        }
+        throw common_params_fit_exception(std::string("no physical device set for tensor: ") + t->name);
+    };
+
+    auto split_state_for = [&](const ggml_tensor * t, const domain_range & group_index) {
+        return llama_model_tensor_split_state_domain(model, t, (int) group_index.index);
+    };
     const size_t nd = simple_devs.size();
     if (nd < 1) {
         llama_model_free(model);
         throw common_params_fit_exception("expert parallel fit needs a meta device with at least one simple device, abort");
     }
 
-
-
     common_comm_memory_reset(simple_devs[0]);
+    if (local_scope && rank_rows.size() > 1) {
+        llama_single_cell(*model, cparams->n_ubatch ? cparams->n_ubatch : cparams->n_batch, nd);
+    }
 
     llama_context * ctx = llama_init_from_model(model, *cparams);
     if (ctx == nullptr) {
@@ -1178,12 +1534,7 @@ static void common_fit_ep(
         throw common_params_fit_exception("failed to create llama_context from model");
     }
 
-
-
-
     llama_internal_comm_connect(ctx);
-
-
 
     std::vector<ggml_backend_buffer_type_t> expert_bufts(nd, nullptr);
     for (size_t j = 0; j < nd; j++) {
@@ -1196,18 +1547,34 @@ static void common_fit_ep(
         }
     }
 
-
-
-
-
-
-
-
-
+    const int repeating = llama_model_n_layer(model);
+    const bool two_domains = rank_rows.size() == 2;
+    std::vector<size_t> domain_layer_cost(two_domains ? size_t(repeating)*nd : 0, 0);
+    std::vector<size_t> expert_cost(two_domains ? size_t(repeating)*nd : 0, 0);
     std::vector<int64_t> dev_model(nd, 0);
 
-
-
+    auto account_layer = [&](const ggml_tensor * t, const domain_range & group_index, int layer_index,
+                             const ggml_backend_meta_split_state & ss) {
+        if (!two_domains || layer_index < 0 || layer_index >= repeating) { return; }
+        const int64_t ne_axis = (ss.axis >= 0 && ss.axis < GGML_MAX_DIMS) ? t->ne[ss.axis] : 0;
+        const int64_t nbytes  = (int64_t) ggml_nbytes(t);
+        for (size_t g = 0; g < rank_rows.size(); ++g) {
+            const ggml_backend_meta_split_state sg = g == group_index.index ? ss
+                : llama_model_tensor_split_state_domain(model, t, (int) g);
+            const size_t width = rank_rows[g].count;
+            for (size_t j = 0; j < width; ++j) {
+                int64_t bytes = nbytes;
+                if (ne_axis > 0 && sg.axis >= 0 && sg.axis < GGML_MAX_DIMS) {
+                    int64_t ne_j = 0;
+                    for (size_t s = 0; s < sg.n_segments; ++s) {
+                        ne_j += sg.ne[s*width + j] * sg.nr[s];
+                    }
+                    bytes = nbytes * ne_j / ne_axis;
+                }
+                domain_layer_cost[size_t(layer_index)*nd + rank_rows[g].first + j] += size_t(bytes);
+            }
+        }
+    };
 
     int64_t mapped_host = 0;
     for (const auto & kv : llama_internal_get_tensor_map(model)) {
@@ -1224,34 +1591,34 @@ static void common_fit_ep(
         if (t->buffer == nullptr || common_buft_is_host_memory(ggml_backend_buffer_get_type(t->buffer))) {
             continue;
         }
-        const ggml_backend_meta_split_state ss = llama_model_tensor_split_state(model, t);
+        const auto group_index = tensor_domain(t);
+        const ggml_backend_meta_split_state ss = split_state_for(t, group_index);
+        int layer_index = -1;
+        if (two_domains) { sscanf(t->name,"blk.%d.",&layer_index); }
         if (!(ss.axis >= 0 && ss.axis < GGML_MAX_DIMS)) {
 
-            for (size_t j = 0; j < nd; j++) {
-                dev_model[j] += (int64_t) ggml_nbytes(t);
+            for (size_t j = 0; j < group_index.count; j++) {
+                dev_model[group_index.first+j] += (int64_t) ggml_nbytes(t);
             }
+            account_layer(t, group_index, layer_index, ss);
             continue;
         }
         const int64_t ne_axis = t->ne[ss.axis];
         if (ne_axis <= 0) {
             continue;
         }
-        for (size_t j = 0; j < nd; j++) {
+        for (size_t j = 0; j < group_index.count; j++) {
             int64_t ne_j = 0;
             for (size_t s = 0; s < ss.n_segments; s++) {
-                ne_j += ss.ne[s*nd + j] * ss.nr[s];
+                ne_j += ss.ne[s*group_index.count + j] * ss.nr[s];
             }
-            dev_model[j] += (int64_t) ggml_nbytes(t) * ne_j / ne_axis;
+            const int64_t bytes = (int64_t) ggml_nbytes(t) * ne_j / ne_axis;
+            dev_model[group_index.first+j] += bytes;
         }
+        account_layer(t, group_index, layer_index, ss);
     }
 
-
-
-
-
-
-
-    struct ep_tensor { int layer; std::vector<int64_t> expert_base; std::vector<int64_t> n_expert; size_t blob_bytes; ggml_type type; int64_t ne0; int kind; };
+    struct ep_tensor { int layer; std::vector<int64_t> expert_base; std::vector<int64_t> n_expert; std::vector<size_t> blob_bytes; ggml_type type; std::vector<int64_t> ne0; int kind; };
     std::vector<ep_tensor> expert_tensors;
     for (const auto & kv : llama_internal_get_tensor_map(model)) {
         const ggml_tensor * t = kv.second;
@@ -1268,35 +1635,61 @@ static void common_fit_ep(
         if (layer < 0) {
             continue;
         }
-        const ggml_backend_meta_split_state ss = llama_model_tensor_split_state(model, t);
-        if (ss.axis != GGML_BACKEND_SPLIT_AXIS_2) {
-            throw common_params_fit_exception("tensor split with experts: expert tensor '" + kv.first +
-                "' is not split along the expert dim, abort");
+        const auto group_index = tensor_domain(t);
+        const ggml_backend_meta_split_state ss = split_state_for(t, group_index);
+        if (two_domains && layer >= 0 && layer < repeating && ss.axis >= 0 && ss.axis < GGML_MAX_DIMS) {
+
+            const int64_t ne_axis = t->ne[ss.axis];
+            const int64_t nbytes  = (int64_t) ggml_nbytes(t);
+            if (ne_axis > 0) {
+                for (size_t g = 0; g < rank_rows.size(); ++g) {
+                    const ggml_backend_meta_split_state sg = g == group_index.index ? ss
+                        : llama_model_tensor_split_state_domain(model, t, (int) g);
+                    for (size_t j = 0; j < rank_rows[g].count; ++j) {
+                        int64_t ne_j = 0;
+                        for (size_t s = 0; s < sg.n_segments; ++s) {
+                            ne_j += sg.ne[s*rank_rows[g].count + j] * sg.nr[s];
+                        }
+                        expert_cost[size_t(layer)*nd + rank_rows[g].first + j] += size_t(nbytes * ne_j / ne_axis);
+                    }
+                }
+            }
         }
+        const bool width_split = rank_rows.size() == 2 &&
+            (ss.axis == GGML_BACKEND_SPLIT_AXIS_0 || ss.axis == GGML_BACKEND_SPLIT_AXIS_1);
+        if (!width_split && ss.axis != GGML_BACKEND_SPLIT_AXIS_2) {
+            throw common_params_fit_exception("unsupported expert split for " + kv.first);
+        }
+        std::vector<size_t> blob(nd, t->nb[2]);
+        std::vector<int64_t> ne0(nd, t->ne[0]);
         std::vector<int64_t> n_expert(nd, 0);
         std::vector<int64_t> expert_base(nd, 0);
         int64_t prefix = 0;
-        for (size_t j = 0; j < nd; j++) {
+        for (size_t j = 0; j < group_index.count; j++) {
             int64_t ne_j = 0;
             for (size_t s = 0; s < ss.n_segments; s++) {
-                ne_j += ss.ne[s*nd + j] * ss.nr[s];
+                ne_j += ss.ne[s*group_index.count + j] * ss.nr[s];
             }
-            n_expert[j]   = ne_j;
-            expert_base[j] = prefix;
+            if (width_split) {
+                const size_t d = group_index.first+j;
+                ne0[d] = ss.axis == GGML_BACKEND_SPLIT_AXIS_0 ? ne_j : t->ne[0];
+                const int64_t rows = ss.axis == GGML_BACKEND_SPLIT_AXIS_1 ? ne_j : t->ne[1];
+                if (ne0[d] % ggml_blck_size(t->type) || rows <= 0 || ne0[d] <= 0) {
+                    throw common_params_fit_exception("invalid quantized FF slice for " + kv.first);
+                }
+                blob[d] = ggml_row_size(t->type, ne0[d]) * rows;
+                n_expert[d] = t->ne[2];
+                LOG_INF("expert FF slice: %s rank %zu shape %lld x %lld bytes/slot %zu experts %lld\n", t->name, d,
+                        (long long)ne0[d], (long long)rows, blob[d], (long long)n_expert[d]);
+                continue;
+            }
+            n_expert[group_index.first+j]   = ne_j;
+            expert_base[group_index.first+j] = prefix;
             prefix += ne_j;
         }
-        expert_tensors.push_back({ layer, std::move(expert_base), std::move(n_expert), (size_t) t->nb[2], t->type, t->ne[0],
+        expert_tensors.push_back({ layer, std::move(expert_base), std::move(n_expert), std::move(blob), t->type, std::move(ne0),
             ggml_expert_kind_of_name(kv.first.c_str()) });
     }
-
-
-
-
-
-
-
-
-
 
     std::set<const ggml_tensor *> counted;
     std::vector<int64_t> ctx_dev(nd, 0);
@@ -1311,11 +1704,12 @@ static void common_fit_ep(
         if (!counted.insert(t).second) {
             continue;
         }
-        const ggml_backend_meta_split_state ss = llama_model_tensor_split_state(model, t);
+        const auto group_index = tensor_domain(t);
+        const ggml_backend_meta_split_state ss = split_state_for(t, group_index);
         if (!(ss.axis >= 0 && ss.axis < GGML_MAX_DIMS)) {
 
-            for (size_t j = 0; j < nd; j++) {
-                ctx_dev[j] += (int64_t) ggml_nbytes(t);
+            for (size_t j = 0; j < group_index.count; j++) {
+                ctx_dev[group_index.first+j] += (int64_t) ggml_nbytes(t);
             }
             continue;
         }
@@ -1323,20 +1717,30 @@ static void common_fit_ep(
         if (ne_axis <= 0) {
             continue;
         }
-        for (size_t j = 0; j < nd; j++) {
+        for (size_t j = 0; j < group_index.count; j++) {
             int64_t ne_j = 0;
             for (size_t s = 0; s < ss.n_segments; s++) {
-                ne_j += ss.ne[s*nd + j] * ss.nr[s];
+                ne_j += ss.ne[s*group_index.count + j] * ss.nr[s];
             }
-            ctx_dev[j] += (int64_t) ggml_nbytes(t) * ne_j / ne_axis;
+            ctx_dev[group_index.first+j] += (int64_t) ggml_nbytes(t) * ne_j / ne_axis;
         }
     }
 
-
-
-
-
+    std::vector<int64_t> compute_dev(nd), draft_compute_dev(nd), prefill_dev(nd), decode_dev(nd);
+    auto charge_compute = [&](ggml_backend_buffer_type_t buft, int64_t bytes, std::vector<int64_t> & ledger) {
+        auto dev = ggml_backend_buft_get_device(buft);
+        if (dev && ggml_backend_dev_is_meta(dev)) {
+            for (size_t r=0; r<ggml_backend_meta_dev_n_devs(dev); ++r) {
+                auto it = std::find(simple_devs.begin(), simple_devs.end(), ggml_backend_meta_dev_simple_dev(dev,r));
+                if (it != simple_devs.end()) { ledger[it-simple_devs.begin()] += bytes; }
+            }
+        } else {
+            auto it = std::find(simple_devs.begin(), simple_devs.end(), dev);
+            if (it != simple_devs.end()) { ledger[it-simple_devs.begin()] += bytes; }
+        }
+    };
     int64_t compute_total = 0;
+    int64_t compute_prefill_total = 0;
     {
         const llama_memory_breakdown mb = llama_get_memory_breakdown(ctx);
         for (const auto & [buft, data] : mb) {
@@ -1344,24 +1748,27 @@ static void common_fit_ep(
 
                 continue;
             }
-            compute_total += (int64_t) data.compute;
+            compute_total         += (int64_t) data.compute;
+            charge_compute(buft, data.compute, compute_dev);
+            charge_compute(buft, data.compute_prefill, prefill_dev);
+            charge_compute(buft, data.compute_decode, decode_dev);
+            compute_prefill_total += (int64_t) data.compute_prefill;
         }
     }
 
-
-
-
-
-
+    size_t first_range = common_fit_uses_full_budget() ? (size_t) compute_prefill_total : 0;
 
     std::vector<int64_t> dev_draft(nd, 0);
     std::vector<int64_t> draft_ctx_dev(nd, 0);
     int64_t draft_compute_total  = 0;
-    int64_t sinks_total          = 0;
+    int64_t sinks_total = 0;
+    int64_t output_sink = 0;
+    const auto sink_bytes = [&](size_t rank) {
+        return sinks_total + (rank >= rank_rows.back().first ? output_sink : 0);
+    };
     int64_t pinned_host          = 0;
     bool    host_fixed_counted   = false;
     if (extra != nullptr) {
-
 
         extra->cparams->n_ctx = cparams->n_ctx;
 
@@ -1378,8 +1785,42 @@ static void common_fit_ep(
             throw common_params_fit_exception(std::string("failed to load the extra model '") + extra->path_model + "'");
         }
 
+        if (extra->dflash_sink) {
+            const int32_t * lids = llama_model_target_layer_ids(model_extra);
+            const uint32_t  n_lids = llama_model_target_layer_ids_n(model_extra);
+            if (lids != nullptr && n_lids > 0) {
+                const int64_t compute_before = compute_total;
 
+                for (uint32_t i = 0; i < n_lids; i++) {
+                    llama_set_embeddings_layer_inp(ctx, (uint32_t) lids[i], true);
+                }
+                llama_reserve(ctx);
 
+                compute_total = 0;
+                std::fill(compute_dev.begin(), compute_dev.end(), 0);
+                std::fill(prefill_dev.begin(), prefill_dev.end(), 0);
+                compute_prefill_total = 0;
+                {
+                    const llama_memory_breakdown mb = llama_get_memory_breakdown(ctx);
+                    for (const auto & [buft, data] : mb) {
+                        if (common_buft_is_host_memory(buft)) {
+                            continue;
+                        }
+                        compute_total         += (int64_t) data.compute;
+            charge_compute(buft, data.compute, compute_dev);
+                    charge_compute(buft, data.compute_prefill, prefill_dev);
+            charge_compute(buft, data.compute_decode, decode_dev);
+                        compute_prefill_total += (int64_t) data.compute_prefill;
+                    }
+                }
+
+                first_range  = common_fit_uses_full_budget() ? (size_t) compute_prefill_total : 0;
+
+                LOG_TRC("%s: DFlash layer-input extraction: target compute %.2f -> %.2f MiB (%.2f MiB more)\n",
+                        __func__, (double) compute_before/MiB, (double) compute_total/MiB,
+                        (double) (compute_total - compute_before)/MiB);
+            }
+        }
 
         extra->cparams->ctx_other = ctx;
         if (extra->h_sink_rows > 0) {
@@ -1395,6 +1836,33 @@ static void common_fit_ep(
             throw common_params_fit_exception(std::string("failed to create llama_context from the extra model '") + extra->path_model + "'");
         }
 
+        auto charge_draft = [&](const ggml_tensor * t, std::vector<int64_t> & ledger) {
+            auto dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(t->buffer));
+            if (!dev) {
+                throw common_params_fit_exception("draft tensor buffer has no device");
+            }
+            const bool meta = ggml_backend_dev_is_meta(dev);
+            const size_t width = meta ? ggml_backend_meta_dev_n_devs(dev) : 1;
+            const int domain_index = meta ? ggml_backend_meta_dev_domain(dev) : -1;
+            const auto ss = domain_index >= 0 ? llama_model_tensor_split_state_domain(model_extra, t, domain_index)
+                                              : llama_model_tensor_split_state(model_extra, t);
+            for (size_t rank = 0; rank < width; ++rank) {
+                auto member = meta ? ggml_backend_meta_dev_simple_dev(dev, rank) : dev;
+                auto it = std::find(simple_devs.begin(), simple_devs.end(), member);
+                if (it == simple_devs.end()) {
+                    throw common_params_fit_exception("draft tensor device is absent from the physical ledger");
+                }
+                int64_t bytes = ggml_nbytes(t);
+                if (meta && ss.axis >= 0 && ss.axis < GGML_MAX_DIMS && t->ne[ss.axis] > 0) {
+                    int64_t extent = 0;
+                    for (size_t seg = 0; seg < ss.n_segments; ++seg) {
+                        extent += ss.ne[seg*width + rank] * ss.nr[seg];
+                    }
+                    bytes = bytes * extent / t->ne[ss.axis];
+                }
+                ledger[it - simple_devs.begin()] += bytes;
+            }
+        };
 
         const auto & map_main = llama_internal_get_tensor_map(model);
         for (const auto & kv : llama_internal_get_tensor_map(model_extra)) {
@@ -1405,37 +1873,18 @@ static void common_fit_ep(
             if (t->buffer == nullptr || common_buft_is_host_memory(ggml_backend_buffer_get_type(t->buffer))) {
                 continue;
             }
-            bool borrowed = false;
+            bool aliased = false;
             for (const auto & kv_main : map_main) {
                 if (kv_main.first == kv.first && kv_main.second == t) {
-                    borrowed = true;
+                    aliased = true;
                     break;
                 }
             }
-            if (borrowed) {
+            if (aliased) {
                 continue;
             }
-            const ggml_backend_meta_split_state ss = llama_model_tensor_split_state(model_extra, t);
-            if (!(ss.axis >= 0 && ss.axis < GGML_MAX_DIMS)) {
-                for (size_t j = 0; j < nd; j++) {
-                    dev_draft[j] += (int64_t) ggml_nbytes(t);
-                }
-                continue;
-            }
-            const int64_t ne_axis = t->ne[ss.axis];
-            if (ne_axis <= 0) {
-                continue;
-            }
-            for (size_t j = 0; j < nd; j++) {
-                int64_t ne_j = 0;
-                for (size_t s = 0; s < ss.n_segments; s++) {
-                    ne_j += ss.ne[s*nd + j] * ss.nr[s];
-                }
-                dev_draft[j] += (int64_t) ggml_nbytes(t) * ne_j / ne_axis;
-            }
+            charge_draft(t, dev_draft);
         }
-
-
 
         for (const auto & kv : llama_internal_get_memory_tensors(ctx_extra)) {
             const ggml_tensor * t = kv.second;
@@ -1448,24 +1897,7 @@ static void common_fit_ep(
             if (!counted.insert(t).second) {
                 continue;
             }
-            const ggml_backend_meta_split_state ss = llama_model_tensor_split_state(model_extra, t);
-            if (!(ss.axis >= 0 && ss.axis < GGML_MAX_DIMS)) {
-                for (size_t j = 0; j < nd; j++) {
-                    draft_ctx_dev[j] += (int64_t) ggml_nbytes(t);
-                }
-                continue;
-            }
-            const int64_t ne_axis = t->ne[ss.axis];
-            if (ne_axis <= 0) {
-                continue;
-            }
-            for (size_t j = 0; j < nd; j++) {
-                int64_t ne_j = 0;
-                for (size_t s = 0; s < ss.n_segments; s++) {
-                    ne_j += ss.ne[s*nd + j] * ss.nr[s];
-                }
-                draft_ctx_dev[j] += (int64_t) ggml_nbytes(t) * ne_j / ne_axis;
-            }
+            charge_draft(t, draft_ctx_dev);
         }
 
         {
@@ -1475,10 +1907,9 @@ static void common_fit_ep(
                     continue;
                 }
                 draft_compute_total  += (int64_t) data.compute;
+                charge_compute(buft, data.compute, draft_compute_dev);
             }
         }
-
-
 
         {
             const size_t sink_row = (size_t) llama_model_n_embd(model) * sizeof(float);
@@ -1487,7 +1918,6 @@ static void common_fit_ep(
                 const uint32_t n_lids = llama_model_target_layer_ids_n(model_extra);
                 if (n_lids > 0) {
 
-
                     sinks_total += (int64_t) (sink_row * n_lids * cparams->n_batch +
                                               sink_row * n_lids * extra->cparams->n_ubatch);
                 }
@@ -1495,15 +1925,16 @@ static void common_fit_ep(
 
             if (extra->h_sink_rows > 0) {
 
-
                 const size_t row = (size_t) llama_model_n_embd_out(model) * sizeof(float);
-                sinks_total += (int64_t) (row * ((size_t) cparams->n_batch + extra->h_sink_rows));
+                output_sink += (int64_t) (row * ((size_t) cparams->n_batch + extra->h_sink_rows));
             }
         }
 
-
-
         common_fit_host_fixed(simple_devs[0], model, ctx, ctx_extra, &mapped_host, &pinned_host);
+        if (extra->mtp_host) {
+
+            pinned_host += extra_bytes(model, model_extra);
+        }
         host_fixed_counted = true;
 
         llama_free(ctx_extra);
@@ -1513,34 +1944,29 @@ static void common_fit_ep(
 
     if (!host_fixed_counted) {
 
-
         common_fit_host_fixed(simple_devs[0], model, ctx, nullptr, &mapped_host, &pinned_host);
     }
-
-
-
-
 
     int64_t ple_bytes  = 0;
     int64_t embd_bytes = 0;
     common_fit_ple_bytes(model, &ple_bytes, &embd_bytes);
+    if (mparams->ple_host_read) {
 
-
+        mapped_host += embd_bytes - ple_bytes;
+    }
 
     std::vector<int64_t> comm_dev(nd, 0);
     for (size_t j = 0; j < nd; j++) {
         comm_dev[j] = common_comm_memory(simple_devs[j]);
     }
 
+    const int snapshot_experts = llama_model_n_expert(model);
     llama_free(ctx);
     llama_model_free(model);
 
     if (expert_tensors.empty()) {
         throw common_params_fit_exception("tensor split with experts: the model carries no expert tensor, abort");
     }
-
-
-
 
     for (size_t j = 0; j < nd; j++) {
         common_expert_reset_allocation(expert_bufts[j]);
@@ -1555,9 +1981,41 @@ static void common_fit_ep(
         free_mem[j] = (int64_t) free;
     }
 
+    if (rank_rows.size()==2 && !mparams->local_part) {
+        std::vector<size_t> budget(nd), fixed(nd);
+        const bool uses_workspace = common_fit_uses_full_budget();
+        for (size_t j=0;j<nd;++j) {
+            const bool first=j<rank_rows[0].count;
+            int64_t nonlayer=dev_model[j];
+            for(int l=0;l<repeating;++l) {
+                if ((l<(repeating+1)/2)==first) { nonlayer-=int64_t(domain_layer_cost[size_t(l)*nd+j]); }
+            }
+            budget[j]=size_t(std::max<int64_t>(free_mem[j] - int64_t(margins_raw[j] + (margins_set ? 0 : COMMON_FIT_EP_MARGIN_DEFAULT)),0));
+            fixed[j]=size_t(std::max<int64_t>(nonlayer,0)+ctx_dev[j]+(rank_rows.size()==2 ? compute_dev[j] : compute_total)+dev_draft[j]+draft_ctx_dev[j]+(rank_rows.size()==2 ? draft_compute_dev[j] : draft_compute_total)+sink_bytes(j)+comm_dev[j]);
+            if (uses_workspace && prefill_dev[j] > 0) {
+                fixed[j] += spare_bytes(size_t(prefill_dev[j]));
+            }
+        }
+        const size_t cut=ggml_domains::choose_boundary(budget.data(),fixed.data(),domain_layer_cost.data(),repeating,nd,rank_rows[0].count,expert_cost.data());
+        if(!cut) { throw common_params_fit_exception("no device set boundary fits measured member budgets"); }
+        mparams->local_part=int32_t(cut);
+
+        return common_fit_ep(path_model,mparams,cparams,margins_raw,margins_set,log_level,cache_ram_mib,extra);
+    }
     common_fit_log_memory_stage_devs(nullptr, 0, nullptr);
     common_fit_log_memory_stage_devs(simple_devs.data(), (int) nd, "fit");
-
+    if (rank_snapshot_output) {
+        rank_snapshot_output->clear();
+        for (const auto & group_index : rank_rows) {
+            for (size_t j = group_index.first; j < group_index.first + group_index.count; ++j) {
+                rank_snapshot_output->push_back({simple_devs[j], group_index.index, free_mem[j], dev_model[j],
+                    ctx_dev[j], compute_dev[j], dev_draft[j], draft_ctx_dev[j], draft_compute_dev[j],
+                    sink_bytes(j), comm_dev[j]});
+                auto & row = rank_snapshot_output->back(); row.decode_compute = decode_dev[j]; row.expert_count = snapshot_experts;
+                for (const auto & t : expert_tensors) row.all_expert_bytes += t.blob_bytes[j]*t.n_expert[j];
+            }
+        }
+    }
 
     std::vector<std::vector<common_expert_tensor>> dev_tensors(nd);
     int64_t host_complement = 0;
@@ -1565,23 +2023,12 @@ static void common_fit_ep(
     std::vector<size_t> slot_budgets(nd, 0);
     bool has_experts = false;
 
-
-
-
     if (extra != nullptr) {
-        LOG_TRC("%s: expert parallel draft: compute %.0f MiB per rank, sinks %.0f MiB per device\n",
-            __func__, draft_compute_total/(1024.0*1024.0), sinks_total/(1024.0*1024.0));
+        LOG_TRC("%s: expert parallel draft: compute %.0f MiB per rank, peak sinks %.0f MiB per device\n",
+            __func__, draft_compute_total/(1024.0*1024.0), (sinks_total + output_sink)/(1024.0*1024.0));
     }
 
-
-
-
-
-
-
-
-
-
+    const size_t n_stage = 1;
 
     std::vector<int64_t> margin_dev(nd, 0);
     for (size_t j = 0; j < nd; j++) {
@@ -1593,23 +2040,35 @@ static void common_fit_ep(
 
     for (size_t j = 0; j < nd; j++) {
         for (const ep_tensor & t : expert_tensors) {
-            dev_tensors[j].push_back({ t.layer, t.expert_base[j], t.n_expert[j], t.blob_bytes, t.type, t.ne0, t.kind });
+
+            if (rank_rows.size() > 1 && t.n_expert[j] == 0) { continue; }
+            dev_tensors[j].push_back({ t.layer, t.expert_base[j], t.n_expert[j], t.blob_bytes[j], t.type, t.ne0[j], t.kind });
         }
     }
-
-
-
-
-
 
     struct ep_plan { int64_t surplus; size_t slot_budget; size_t stage_bytes; size_t slot_used; size_t host_bytes; size_t stage_peak;
         double routed_share = -1.0; };
 
-
+    const auto reserve_for = [&](size_t j) -> size_t {
+        return rank_rows.size() == 2 && common_fit_uses_full_budget() ? size_t(prefill_dev[j]) : first_range;
+    };
+    const auto reserve_margin_for = [&](size_t j) -> size_t {
+        const auto bytes = reserve_for(j);
+        return bytes ? spare_bytes(bytes) : 0;
+    };
     const auto plan_device = [&](size_t j, int64_t reserve, std::vector<size_t> * host_each_j, size_t slot_cap) -> ep_plan {
         ep_plan pl = {};
-        pl.surplus = free_mem[j] - dev_model[j] - ctx_dev[j] - compute_total
-                   - dev_draft[j] - draft_ctx_dev[j] - draft_compute_total - sinks_total - reserve;
+        pl.surplus = free_mem[j] - dev_model[j] - ctx_dev[j] - (rank_rows.size()==2 ? compute_dev[j] : compute_total)
+                   - dev_draft[j] - draft_ctx_dev[j] - (rank_rows.size()==2 ? draft_compute_dev[j] : draft_compute_total) - sink_bytes(j) - reserve;
+
+        const int64_t margin_taken = std::min((int64_t) reserve_margin_for(j), std::max<int64_t>(pl.surplus, 0));
+        if (margin_taken < (int64_t) reserve_margin_for(j)) {
+            LOG_WRN("%s: device %zu: the surplus (%.2f MiB) cannot pay the reserve margin (%.2f MiB);"
+                    " the slot block grows by %.2f MiB\n",
+                __func__, j, (double) pl.surplus/MiB, (double) reserve_margin_for(j)/MiB,
+                (double) ((int64_t) reserve_margin_for(j) - margin_taken)/MiB);
+        }
+        pl.surplus -= margin_taken;
         if (pl.surplus <= 0) {
 
             size_t slot_used_none = 0;
@@ -1623,7 +2082,7 @@ static void common_fit_ep(
             throw common_params_fit_exception(
                 "expert store: device " + std::to_string(j) + " has no VRAM surplus for expert slots,"
                 " so the " + std::to_string((host_peak_none + MiB - 1)/MiB) +
-                " MiB staging of one prefill batch cannot be allocated; reduce the context size,"
+                " MiB scratch of one prefill batch cannot be allocated; reduce the context size,"
                 " use more devices or a lower quantization");
         }
         pl.slot_budget = std::min((size_t) pl.surplus, slot_cap);
@@ -1632,12 +2091,12 @@ static void common_fit_ep(
                 throw common_params_fit_exception("expert store: the buffer type of device " + std::to_string(j) +
                     " has no placement plan, abort");
             }
-            const size_t next = std::min(pl.stage_peak, (size_t) pl.surplus);
+            const size_t next = std::min(pl.stage_peak, (size_t) pl.surplus / n_stage);
             if (next == pl.stage_bytes) {
                 break;
             }
             pl.stage_bytes = next;
-            pl.slot_budget = std::min((size_t) pl.surplus - pl.stage_bytes, slot_cap);
+            pl.slot_budget = std::min((size_t) pl.surplus - pl.stage_bytes * n_stage, slot_cap);
         }
         if (!common_expert_plan(expert_bufts[j], dev_tensors[j], pl.slot_budget, &pl.slot_used, &pl.host_bytes, &pl.stage_peak,
                 host_each_j, hp_neu, &pl.routed_share)) {
@@ -1645,27 +2104,17 @@ static void common_fit_ep(
                 " has no placement plan, abort");
         }
 
-
-
-        common_expert_log_static_staging(__func__, pl.routed_share);
         if (pl.stage_peak > pl.stage_bytes) {
             throw common_params_fit_exception(
                 "expert store: device " + std::to_string(j) + " needs " +
-                std::to_string((pl.stage_peak + MiB - 1)/MiB) + " MiB of staging for the host experts of one prefill batch (one region per expert tensor kind), but only " +
-                std::to_string(pl.stage_bytes/MiB) + " MiB fit (short by " +
+                std::to_string((pl.stage_peak + MiB - 1)/MiB) + " MiB of scratch for the host experts of one prefill batch (one region per expert tensor kind)"
+                " and " + std::to_string(n_stage) + " CUDA streams stage on these weights, but only " +
+                std::to_string(pl.stage_bytes/MiB) + " MiB per stream fit (short by " +
                 std::to_string((pl.stage_peak - pl.stage_bytes + MiB - 1)/MiB) +
-                " MiB); reduce the context size, use more devices or a lower quantization");
+                " MiB per stream); reduce the context size, use more devices or a lower quantization");
         }
         return pl;
     };
-
-
-
-
-
-
-
-
 
     const auto plan_devices = [&](const int64_t & pt_fixed_in, std::vector<std::vector<size_t>> & host_each_out, int64_t & pt_hc_out) {
         int64_t host_first = 0;
@@ -1688,11 +2137,7 @@ static void common_fit_ep(
     int64_t pt_hc    = 0;
     std::vector<ep_plan> plans = plan_devices(pt_fixed, host_each, pt_hc);
 
-
-
-
-
-    if (ple_bytes > 0) {
+    if (!mparams->ple_host_read && ple_bytes > 0) {
         std::vector<int>    seq_dev;
         std::vector<size_t> seq_size;
         for (size_t j = 0; j < nd; j++) {
@@ -1701,20 +2146,18 @@ static void common_fit_ep(
                 seq_size.push_back(bytes);
             }
         }
-        if (common_fit_ple_host_read(mparams, simple_devs, seq_dev, seq_size, &mapped_host,
-                pinned_host, ple_bytes, embd_bytes, cache_ram_mib)) {
 
+        int64_t arena_total = 0;
+        for (const size_t bytes : seq_size) {
+            arena_total += (int64_t) bytes;
+        }
+        if (common_fit_ple_host_read(mparams, simple_devs, seq_dev, seq_size, arena_total, &mapped_host,
+                pinned_host, ple_bytes, embd_bytes, cache_ram_mib,  true)) {
 
-            pt_fixed = page_table(mapped_host + pinned_host);
-            pt_hc    = 0;
-            plans = plan_devices(pt_fixed, host_each, pt_hc);
+            LOG_INF("%s: re-measuring the n-gram row-read graph\n", __func__);
+            return common_fit_ep(path_model, mparams, cparams, margins_raw, margins_set, log_level, cache_ram_mib, extra);
         }
     }
-
-
-
-
-
 
     std::vector<size_t> slot_budgets_own(nd, 0);
     size_t slot_equal = SIZE_MAX;
@@ -1722,10 +2165,12 @@ static void common_fit_ep(
         slot_budgets_own[j] = plans[j].slot_budget;
         slot_equal = std::min(slot_equal, plans[j].slot_budget);
     }
-    for (size_t j = 0; j < nd; j++) {
-        if (plans[j].slot_budget != slot_equal) {
-            const int64_t reserve = comm_dev[j] + pt_fixed + pt_hc + margin_dev[j];
-            plans[j] = plan_device(j, reserve, &host_each[j], slot_equal);
+    if (rank_rows.size() != 2) {
+        for (size_t j = 0; j < nd; j++) {
+            if (plans[j].slot_budget != slot_equal) {
+                const int64_t reserve = comm_dev[j] + pt_fixed + pt_hc + margin_dev[j];
+                plans[j] = plan_device(j, reserve, &host_each[j], slot_equal);
+            }
         }
     }
 
@@ -1737,20 +2182,23 @@ static void common_fit_ep(
                 " draft %.0f MiB, draft context %.0f MiB, draft compute %.0f MiB, sinks %.0f MiB,"
                 " comm %.0f MiB, page tables %.0f MiB, margin %.0f MiB -> surplus %.0f MiB\n",
             __func__, j, (double) free_mem[j]/MiB, (double) dev_model[j]/MiB, (double) ctx_dev[j]/MiB,
-            (double) compute_total/MiB, (double) dev_draft[j]/MiB, (double) draft_ctx_dev[j]/MiB,
-            (double) draft_compute_total/MiB, (double) sinks_total/MiB, (double) comm_dev[j]/MiB,
+            (double) (rank_rows.size()==2 ? compute_dev[j] : compute_total)/MiB, (double) dev_draft[j]/MiB, (double) draft_ctx_dev[j]/MiB,
+            (double) (rank_rows.size()==2 ? draft_compute_dev[j] : draft_compute_total)/MiB, (double) sink_bytes(j)/MiB, (double) comm_dev[j]/MiB,
             (double) pt_j/MiB, (double) margin_dev[j]/MiB, (double) pl.surplus/MiB);
 
-        common_expert_set_budget(expert_bufts[j], pl.slot_budget, pl.stage_bytes);
+        set_limit(expert_bufts[j], pl.slot_budget, pl.stage_bytes, reserve_for(j) + reserve_margin_for(j));
         common_expert_record_plan(expert_bufts[j], pl.slot_used, pl.host_bytes);
 
         const double hit = pl.slot_used + pl.host_bytes > 0
             ? 100.0 * (double) pl.slot_used / (double) (pl.slot_used + pl.host_bytes) : 0.0;
-        LOG_TRC("%s: device %zu: dense %.0f MiB, context %.0f MiB, compute %.0f MiB, expert slots %.0f MiB (budget %.0f MiB), staging %.0f MiB, host complement %.0f MiB, decode hit %.0f%% (uniform)\n",
+        LOG_TRC("%s: device %zu: dense %.0f MiB, context %.0f MiB, compute %.0f MiB, expert slots %.0f MiB (budget %.0f MiB), scratch %.0f MiB, host complement %.0f MiB, decode hit %.0f%% (uniform), reserve %.0f MiB (margin %.0f MiB)\n",
             __func__, j,
-            (double) dev_model[j]/MiB, (double) ctx_dev[j]/MiB, (double) compute_total/MiB,
+            (double) dev_model[j]/MiB, (double) ctx_dev[j]/MiB,
+            (double) (rank_rows.size()==2 ? compute_dev[j] : compute_total)/MiB,
             pl.slot_used/1024.0/1024.0, pl.slot_budget/1024.0/1024.0, pl.stage_bytes/1024.0/1024.0,
-            pl.host_bytes/1024.0/1024.0, hit);
+            pl.host_bytes/1024.0/1024.0, hit, (double) (reserve_for(j) + reserve_margin_for(j))/MiB, (double) reserve_margin_for(j)/MiB);
+        LOG_TRC("%s: device %zu: scratch reserved for %zu CUDA stream(s): %.0f MiB each, %.0f MiB in total\n",
+            __func__, j, n_stage, pl.stage_bytes/1024.0/1024.0, (double) n_stage * pl.stage_bytes/1024.0/1024.0);
         slot_budgets[j] = slot_budgets_own[j];
         host_complement += (int64_t) pl.host_bytes;
         has_experts = true;
@@ -1785,11 +2233,12 @@ static void common_fit_ep(
                 snprintf(buf, sizeof(buf), "%s%.0f", j == 0 ? "" : ",", (slot_budgets[j] - min_slot)/1024.0/1024.0);
                 cuts += buf;
             }
-            LOG_TRC("%s: expert slot budgets equalized to %.0f MiB on every device (cut per device %s MiB)\n",
-                __func__, min_slot/1024.0/1024.0, cuts.c_str());
+            if (!(rank_rows.size() == 2)) {
+                LOG_TRC("%s: expert slot budgets equalized to %.0f MiB on every device (cut per device %s MiB)\n",
+                    __func__, min_slot/1024.0/1024.0, cuts.c_str());
+            }
         }
     }
-
 
     {
         std::vector<int>    seq_dev;
@@ -1808,6 +2257,16 @@ static void common_fit_ep(
         int     fail_node  = -1;
         size_t  fail_bytes = 0;
         int64_t fail_avail = 0;
+        {
+
+            int64_t arena_total = 0;
+            for (const size_t bytes : seq_size) {
+                arena_total += (int64_t) bytes;
+            }
+
+            check_limit(__func__, arena_total, mapped_host, pinned_host,
+                "the expert parallel placement");
+        }
         const int check = common_expert_check_host_nodes(simple_devs, seq_dev, seq_size,
             mapped_host, pinned_host, mparams->ple_host_read,
             node_bytes, node_avail, node_ids, &n_nodes, &fail_node, &fail_bytes, &fail_avail);
@@ -1837,10 +2296,24 @@ static void common_fit_ep(
             }
             LOG_TRC("%s: expert store host complement %" PRId64 " MiB fits, per NUMA node:%s\n",
                 __func__, total/MiB, per_node.c_str());
+
+            const int64_t disk_bytes = ggml_expert_store_disk_bytes();
+            if (disk_bytes > 0) {
+                int64_t avail_total = 0;
+                for (size_t n = 0; n < n_nodes; n++) {
+                    avail_total += node_avail[n];
+                }
+                if (disk_bytes > avail_total) {
+                    throw std::runtime_error(
+                        "expert store disk tier: the pack file needs " + std::to_string(disk_bytes/MiB) +
+                        " MiB of page cache but the NUMA nodes hold " + std::to_string(avail_total/MiB) +
+                        " MiB; use a smaller --expert-disk-gib or free the nodes");
+                }
+                LOG_TRC("%s: expert store disk tier %" PRId64 " MiB, page cache budget %" PRId64 " MiB\n",
+                    __func__, disk_bytes/MiB, disk_bytes/MiB);
+            }
         }
     }
-    GGML_UNUSED(host_complement);
-    GGML_UNUSED(log_level);
 }
 
 static void common_params_fit_impl(
@@ -1866,10 +2339,6 @@ static void common_params_fit_impl(
     dmds_t   dmds_extra;       // memory of the extra model, laid out on the devices of the main model
     uint32_t n_ctx_extra = 0;  // context that memory was measured at
 
-    // the extra model competes for the same memory as the main model, add it to every
-    // measurement. The fresh measurement comes from the same common_get_device_memory_data_impl
-    // call that measured the main model (with the main model still alive, so the extra model
-    // can borrow its shared tensors); it is empty when the cached values are still valid.
     auto add_extra_memory = [&](dmds_t & dmds, const dmds_t & measured_extra, const std::vector<ggml_backend_dev_t> & devs_extra) {
         if (extra == nullptr) {
             return;
@@ -1894,9 +2363,6 @@ static void common_params_fit_impl(
                 }
             }
 
-
-
-
             std::string per_dev;
             for (size_t id = 0; id < devs.size(); id++) {
                 const llama_memory_breakdown_data & mb = dmds_extra[id].mb;
@@ -1920,24 +2386,14 @@ static void common_params_fit_impl(
         }
     };
 
-
-
-
-    int64_t host_fixed_mapped = 0;
-    int64_t host_fixed_pinned = 0;
-
-
-
-    int64_t ple_bytes  = 0;
-    int64_t embd_bytes = 0;
-
-
-
-
+    uint64_t fit_measurement_seq = 0;
 
     auto measure_main = [&](dmds_t & dmds, std::vector<common_expert_tensor> * expert_tensors = nullptr,
-            const llama_model_params * mparams_over = nullptr) {
-        const bool need_extra = extra != nullptr && (dmds_extra.empty() || n_ctx_extra != cparams->n_ctx);
+            const llama_model_params * mparams_over = nullptr,
+            const std::string & placement = std::string()) -> common_fit_host_account {
+
+        const bool need_extra = extra != nullptr && (dmds_extra.empty() || n_ctx_extra != cparams->n_ctx ||
+                (hp_nex > 0 && extra->dflash_sink && mparams->split_mode == LLAMA_SPLIT_MODE_LAYER));
         dmds_t measured_extra;
         std::vector<ggml_backend_dev_t> devs_extra;
         if (need_extra) {
@@ -1947,12 +2403,18 @@ static void common_params_fit_impl(
                 __func__, cparams->n_ctx);
         }
 
+        common_fit_host_account account;
+        account.id        = ++fit_measurement_seq;
+        account.placement = placement;
+
         dmds = common_get_device_memory_data_impl(
             path_model, mparams_over != nullptr ? mparams_over : mparams, cparams, devs, hp_ngl, hp_nct, hp_nex, hp_neu, log_level,
             expert_tensors, extra, need_extra ? &measured_extra : nullptr, need_extra ? &devs_extra : nullptr,
-            &host_fixed_mapped, &host_fixed_pinned, &ple_bytes, &embd_bytes);
+            &account);
 
         add_extra_memory(dmds, measured_extra, devs_extra);
+
+        return account;
     };
 
     // step 1: get data for default parameters and check whether any changes are necessary in the first place
@@ -1977,23 +2439,13 @@ static void common_params_fit_impl(
 
     const size_t nd = devs.size(); // number of devices
 
-
-
-
-
-
-
-
-    if (mparams->split_mode == LLAMA_SPLIT_MODE_TENSOR) {
+    if (!devs.empty() && ggml_backend_dev_is_meta(devs.front())) {
         if (hp_nex == 0) {
-            throw common_params_fit_exception("llama_params_fit is not implemented for SPLIT_MODE_TENSOR, abort");
+            throw common_params_fit_exception("expert parallel fit is not implemented without experts, abort");
         }
         common_fit_ep(path_model, mparams, cparams, margins_raw, margins_set, log_level, cache_ram_mib, extra);
         return;
     }
-
-
-
 
     common_fit_log_memory_stage_devs(devs.data(), (int) nd, "fit");
 
@@ -2031,6 +2483,14 @@ static void common_params_fit_impl(
     std::vector<int64_t> projected_free_per_device;
     projected_free_per_device.reserve(nd);
 
+    const bool expert_tiers_explicit = hp_nex > 0 && nd > 0 &&
+        (ggml_expert_store_host_budget() >= 0 || ggml_expert_store_disk_budget() >= 0);
+    if (expert_tiers_explicit) {
+        LOG_INF("%s: the expert tiers were sized by the operator (host %" PRId64 " MiB, disk %" PRId64
+            " MiB): the expert store is planned for the placement, the memory fit does not shortcut it\n",
+            __func__, ggml_expert_store_host_budget()/MiB, ggml_expert_store_disk_budget()/MiB);
+    }
+
     if (nd == 0) {
         sum_projected_used = dmds_full.back().mb.total();
         sum_free           = dmds_full.back().total;
@@ -2067,13 +2527,13 @@ static void common_params_fit_impl(
         LOG_TRC("%s: projected to use %" PRId64 " MiB of device memory vs. %" PRId64 " MiB of free device memory\n",
             __func__, sum_projected_used/MiB, sum_free/MiB);
         if (nd == 1) {
-            if (projected_free_per_device[0] >= margins[0]) {
+            if (projected_free_per_device[0] >= margins[0] && !expert_tiers_explicit) {
                 LOG_TRC("%s: will leave %" PRId64 " >= %" PRId64 " MiB of free device memory, no changes needed\n",
                     __func__, projected_free_per_device[0]/MiB, margins[0]/MiB);
                 return;
             }
         } else {
-            bool changes_needed = false;
+            bool changes_needed = bool(expert_tiers_explicit);
             for (size_t id = 0; id < nd; id++) {
                 if (projected_free_per_device[id] < margins[id]) {
                     changes_needed = true;
@@ -2152,7 +2612,9 @@ static void common_params_fit_impl(
                             __func__, n_ctx_max, cparams->n_ctx, memory_reduction/MiB);
                         if (nd <= 1) {
                             LOG_TRC("%s: entire model can be fit by reducing context\n", __func__);
-                            return;
+                            if (!expert_tiers_explicit) {
+                                return;
+                            }
                         }
                         LOG_TRC("%s: entire model should be fit across devices by reducing context\n", __func__);
                     } else {
@@ -2176,9 +2638,6 @@ static void common_params_fit_impl(
     if (nd == 0) {
         throw common_params_fit_exception("was unable to fit model into system memory by reducing context, abort");
     }
-
-
-
 
     const bool user_ngl = mparams->n_gpu_layers != default_mparams.n_gpu_layers;
     bool user_ts = false;
@@ -2241,7 +2700,6 @@ static void common_params_fit_impl(
                 static std::array<std::string, n_strings> patterns;
                 if (patterns[il].empty()) {
 
-
                     patterns[il] = "blk\\." + std::to_string(il) + "\\.ffn_(up|down|gate_up|gate)_(ch|)exps\\.weight";
                 }
                 return patterns[il].c_str();
@@ -2266,8 +2724,6 @@ static void common_params_fit_impl(
 
     const size_t ntbo = llama_max_tensor_buft_overrides();
 
-
-
     std::vector<ggml_backend_buffer_type_t> moe_bufts;
     moe_bufts.reserve(nd);
     for (size_t id = 0; id < nd; id++) {
@@ -2280,32 +2736,17 @@ static void common_params_fit_impl(
         moe_bufts.push_back(mapped != nullptr ? mapped : ggml_backend_cpu_buffer_type());
     }
 
-
-
     for (size_t id = 0; id < nd; id++) {
         common_expert_reset_allocation(moe_bufts[id]);
     }
-
-
-
-
 
     for (size_t id = 0; id < nd; id++) {
         common_expert_device_ready(moe_bufts[id]);
     }
 
-
-
-
     measure_main(dmds_full);
     common_fit_log_memory_stage_devs(nullptr, 0, nullptr);
     common_fit_log_memory_stage_devs(devs.data(), (int) nd, "fit_ready");
-
-
-
-
-
-
 
     bool all_expert_store = hp_nex > 0;
     for (size_t id = 0; id < nd; id++) {
@@ -2324,9 +2765,6 @@ static void common_params_fit_impl(
         throw common_params_fit_exception("model_params::tensor_split already set by user, abort");
     }
 
-
-
-
     std::vector<float> ts_work(nd > 0 ? nd : 1, 0.0f);
     std::vector<llama_model_tensor_buft_override> tbo_work(ntbo);
 
@@ -2339,10 +2777,7 @@ static void common_params_fit_impl(
             llama_model_tensor_buft_override * tbo_out,
             bool keep_split = false) {
 
-
         std::fill(tbo_out, tbo_out + ntbo, llama_model_tensor_buft_override{nullptr, nullptr});
-
-
 
         if (!keep_split) {
             mparams.n_gpu_layers = 0;
@@ -2354,9 +2789,6 @@ static void common_params_fit_impl(
             }
         }
         assert(uint32_t(mparams.n_gpu_layers) <= hp_ngl + 1);
-
-
-
 
         const uint32_t n_gpu       = uint32_t(mparams.n_gpu_layers);
         const uint32_t i_gpu_start = hp_ngl + 1 > n_gpu ? hp_ngl + 1 - n_gpu : 0;
@@ -2374,9 +2806,6 @@ static void common_params_fit_impl(
             }
         }
 
-
-
-
         auto is_gpu_layer = [&](uint32_t il) {
             return act_gpu > 0 && il >= i_gpu_start && il - i_gpu_start < act_gpu;
         };
@@ -2384,7 +2813,7 @@ static void common_params_fit_impl(
         auto get_layer_dev = [&](uint32_t il) -> size_t {
             GGML_ASSERT(is_gpu_layer(il));
             return nd == 1 ? 0 :
-                std::upper_bound(split_points.begin(), split_points.end(), float(il - i_gpu_start)/act_gpu) - split_points.begin();
+                std::upper_bound(split_points.begin(), split_points.end(), llama_layer_split_fraction(il, i_gpu_start, act_gpu, hp_ngl)) - split_points.begin();
         };
 
         uint32_t il0 = i_gpu_start; // start index for tensor buft overrides
@@ -2393,8 +2822,6 @@ static void common_params_fit_impl(
 
         size_t itbo = 0;
         for (size_t id = 0; id < nd; id++) {
-
-
 
             if (all_expert_store) {
                 for (uint32_t il = il0; il < il0 + ngl_per_device[id].n_full(); il++) {
@@ -2453,8 +2880,6 @@ static void common_params_fit_impl(
 
                 const common_layer_fraction_t lf = il == il0 ? ngl_per_device[id].overflow_type : LAYER_FRACTION_MOE;
 
-
-
                 tbo_out[itbo].pattern = get_overflow_pattern(il, LAYER_FRACTION_MOE);
                 tbo_out[itbo].buft    = moe_bufts[id_dev];
                 itbo++;
@@ -2465,7 +2890,6 @@ static void common_params_fit_impl(
                         ggml_backend_buft_name(moe_bufts[id_dev]),
                         ggml_backend_dev_name(ggml_backend_buft_get_device(moe_bufts[id_dev])));
                 }
-
 
                 if (lf != LAYER_FRACTION_MOE) {
                     tbo_out[itbo].pattern = get_overflow_pattern(il, lf);
@@ -2482,17 +2906,33 @@ static void common_params_fit_impl(
     };
 
     // utility function that returns the memory use per device for given numbers of layers per device
+
     int64_t host_used = 0;
     dmds_t  dmds_last;
     auto get_memory_for_layers = [&](
             const char * func_name,
             const std::vector<ngl_t> & ngl_per_device,
-            const std::vector<ggml_backend_buffer_type_t> & overflow_bufts) -> std::vector<int64_t> {
+            const std::vector<ggml_backend_buffer_type_t> & overflow_bufts) -> common_fit_layer_measurement {
         llama_model_params mparams_copy = *mparams;
         set_ngl_tensor_split_tbo(ngl_per_device, overflow_bufts, mparams_copy, ts_work.data(), tbo_work.data());
 
+        std::string placement;
+        for (size_t id = 0; id < nd; id++) {
+            const ngl_t & n = ngl_per_device[id];
+            if (!placement.empty()) {
+                placement += ", ";
+            }
+            placement += "device " + std::to_string(id) + ": " + std::to_string(n.n_layer) + " layers";
+            if (n.n_part > 0) {
+                placement += " + " + std::to_string(n.n_part) + " partial";
+            }
+        }
+        if (placement.empty()) {
+            placement = "no layers";
+        }
+
         dmds_t dmd_nl;
-        measure_main(dmd_nl, nullptr, &mparams_copy);
+        const common_fit_host_account account = measure_main(dmd_nl, nullptr, &mparams_copy, placement);
 
         host_used = dmd_nl.back().mb.total();
 
@@ -2503,18 +2943,20 @@ static void common_params_fit_impl(
                 "%s: id=%zu, n_layer=%2" PRIu32 ", n_part=%2" PRIu32 ", overflow_type=%d, mem=%6" PRId64 " MiB\n",
                 func_name, id, n.n_layer, n.n_part, int(n.overflow_type), dmd_nl[id].mb.total()/MiB);
         }
+        LOG_TRC("%s: host fixed of measurement #%llu (%s): mapped %.1f MiB, pinned %.1f MiB\n",
+                func_name, (unsigned long long) account.id, placement.c_str(),
+                (double) account.mapped/1048576.0, (double) account.pinned/1048576.0);
 
-        std::vector<int64_t> ret;
-        ret.reserve(nd);
+        common_fit_layer_measurement ret;
+        ret.account = account;
+        ret.mem.reserve(nd);
         for (size_t id = 0; id < nd; id++) {
-            ret.push_back(dmd_nl[id].mb.total());
+            ret.mem.push_back(dmd_nl[id].mb.total());
         }
 
         dmds_last = std::move(dmd_nl);
         return ret;
     };
-
-
 
     auto check_host_memory = [&](
             const std::vector<ngl_t> & ngl_per_device,
@@ -2526,8 +2968,6 @@ static void common_params_fit_impl(
         bool uses_mapped = false;
         for (size_t id = 0; id < nd; id++) {
 
-
-
             if (ngl_per_device[id].n_part > 0 && ggml_backend_buft_is_device_mapped(moe_bufts[id]) &&
                     !common_buft_is_device_expert(moe_bufts[id])) {
                 uses_mapped = true;
@@ -2537,7 +2977,7 @@ static void common_params_fit_impl(
         if (!uses_mapped) {
             return;
         }
-        get_memory_for_layers(__func__, ngl_per_device, overflow_bufts);
+        (void) get_memory_for_layers(__func__, ngl_per_device, overflow_bufts);
 
         const int64_t host_free   = dmds_full.back().free;
         const int64_t host_margin = nd < llama_max_devices() ? (int64_t) margins_s[nd] : 0;
@@ -2579,7 +3019,6 @@ static void common_params_fit_impl(
                 __func__, -global_surplus_cpu_moe/MiB);
         }
 
-
         std::fill(tbo_work.begin(), tbo_work.end(), llama_model_tensor_buft_override{nullptr, nullptr});
     }
 
@@ -2597,24 +3036,13 @@ static void common_params_fit_impl(
     }
 
     std::vector<ngl_t> ngl_per_device(nd);
-    std::vector<int64_t> mem = get_memory_for_layers(__func__, ngl_per_device, overflow_bufts);
+    std::vector<int64_t> mem = get_memory_for_layers(__func__, ngl_per_device, overflow_bufts).mem;
 
-
-
-
-
-
-
-
-
-
-    auto apply_expert_budgets = [&]() {
+    auto apply_expert_budgets = [&](const std::vector<ngl_t> & ngl_cur) {
         if (hp_nex == 0) {
             return;
         }
 
-        // layer -> device of the MoE placement, the same mapping that set_ngl_tensor_split_tbo
-        // wrote into the tensor buft overrides
         std::vector<int> layer_dev((size_t) hp_ngl + 2, -1);
         std::vector<int> dev_first(nd, -1);
         std::vector<int> dev_last(nd, -1);
@@ -2637,13 +3065,12 @@ static void common_params_fit_impl(
                 }
             }
 
-
             auto get_layer_dev = [&](uint32_t il) -> size_t {
                 if (act_gpu == 0 || il < i_gpu_start || il - i_gpu_start >= act_gpu) {
                     return (size_t) -1;
                 }
                 return nd == 1 ? 0 :
-                    std::upper_bound(split_points.begin(), split_points.end(), float(il - i_gpu_start)/act_gpu) - split_points.begin();
+                    std::upper_bound(split_points.begin(), split_points.end(), llama_layer_split_fraction(il, i_gpu_start, act_gpu, hp_ngl)) - split_points.begin();
             };
 
             for (uint32_t il = i_gpu_start; il < i_gpu_start + act_gpu && (size_t) il < layer_dev.size(); il++) {
@@ -2656,8 +3083,6 @@ static void common_params_fit_impl(
                     dev_last[id_dev] = (int) il;
                 }
             }
-
-
 
             std::string ranges = i_gpu_start > 0 ? "CPU 0.." + std::to_string(i_gpu_start - 1) : "CPU none";
             for (size_t id = 0; id < nd; id++) {
@@ -2674,21 +3099,18 @@ static void common_params_fit_impl(
             LOG_TRC("%s: layer ranges: %s\n", __func__, ranges.c_str());
         }
 
-
-
-
         std::vector<int> tensor_dev = layer_dev;
         if (!all_expert_store) {
             std::fill(tensor_dev.begin(), tensor_dev.end(), -1);
             uint32_t il0 = i_gpu_start;
             for (size_t id = 0; id < nd; id++) {
-                il0 += ngl_per_device[id].n_full();
-                for (uint32_t il = il0; il < il0 + ngl_per_device[id].n_part && (size_t) il < tensor_dev.size(); il++) {
+                il0 += ngl_cur[id].n_full();
+                for (uint32_t il = il0; il < il0 + ngl_cur[id].n_part && (size_t) il < tensor_dev.size(); il++) {
                     if (layer_dev[il] == (int) id) {
                         tensor_dev[il] = (int) id;
                     }
                 }
-                il0 += ngl_per_device[id].n_part;
+                il0 += ngl_cur[id].n_part;
             }
         }
 
@@ -2699,20 +3121,32 @@ static void common_params_fit_impl(
             }
         }
 
-
-
-
-
         std::vector<int64_t> mem_final;
+
+        common_fit_host_account gate_account;
         if (all_expert_store) {
-            mem_final = get_memory_for_layers(__func__, ngl_per_device, overflow_bufts);
+            const common_fit_layer_measurement final_measurement = get_memory_for_layers(__func__, ngl_cur, overflow_bufts);
+            mem_final    = final_measurement.mem;
+            gate_account = final_measurement.account;
+            if (rank_snapshot_output && rank_snapshot_output->size() == nd) {
+                for (size_t id = 0; id < nd; ++id) {
+                    int64_t exp_total = 0;
+                    for (const auto & t : dev_tensors[id]) {
+                        exp_total += int64_t(t.blob_bytes) * int64_t(t.n_expert);
+                    }
+                    if (exp_total > 0) {
+                        (*rank_snapshot_output)[id].all_expert_bytes = exp_total;
+                    }
+                }
+            }
         }
 
         int64_t host_complement = 0;
 
+        const size_t n_stage = 1;
+
         std::vector<size_t> slot_budgets(nd, 0);
         bool has_experts = false;
-
 
         std::vector<std::vector<size_t>> host_each(nd);
         for (size_t id = 0; id < nd; id++) {
@@ -2723,15 +3157,27 @@ static void common_params_fit_impl(
             int64_t surplus;
             if (all_expert_store) {
 
-
-
-
                 surplus = dmds_last[id].free - mem_final[id] - margins[id];
             } else {
                 surplus = dmds_cpu_moe[id].free - int64_t(dmds_cpu_moe[id].mb.total()) - margins[id];
             }
-            if (surplus <= 0) {
 
+            const llama_memory_breakdown_data & mb_dev = all_expert_store ? dmds_last[id].mb : dmds_cpu_moe[id].mb;
+            const size_t first_range = common_fit_uses_full_budget() ? mb_dev.compute_prefill : 0;
+            const size_t reserve_margin = first_range > 0 ? spare_bytes(first_range) : 0;
+            size_t reserve_total = first_range + reserve_margin;
+            if (reserve_total > 0) {
+                const size_t reserve_region = common_expert_workspace_size(first_range, reserve_margin);
+                const int64_t region_cost  = (int64_t) (reserve_region - first_range);
+                if (surplus < region_cost) {
+
+                    reserve_total = 0;
+                } else {
+                    surplus -= region_cost;
+                }
+            }
+
+            if (surplus <= 0) {
 
                 size_t slot_used_none = 0;
                 size_t host_bytes_none = 0;
@@ -2745,16 +3191,16 @@ static void common_params_fit_impl(
                     throw common_params_fit_exception(
                         "expert store: device " + std::to_string(id) + " has no VRAM surplus for expert slots,"
                         " so the " + std::to_string((host_peak_none + MiB - 1)/MiB) +
-                        " MiB staging of one prefill batch cannot be allocated; reduce the context size,"
+                        " MiB scratch of one prefill batch cannot be allocated; reduce the context size,"
                         " use more devices or a lower quantization");
                 }
 
-                common_expert_set_budget(moe_bufts[id], 0, 0);
+                set_limit(moe_bufts[id], 0, 0, 0);
                 continue;
             }
             if (dev_tensors[id].empty()) {
 
-                common_expert_set_budget(moe_bufts[id], 0, 0);
+                set_limit(moe_bufts[id], 0, 0, 0);
                 continue;
             }
 
@@ -2768,12 +3214,12 @@ static void common_params_fit_impl(
                     throw common_params_fit_exception("expert store: the buffer type of device " + std::to_string(id) +
                         " has no placement plan, abort");
                 }
-                const size_t next = std::min(stage_peak, (size_t) surplus);
+                const size_t next = std::min(stage_peak, (size_t) surplus / n_stage);
                 if (next == stage_bytes) {
                     break;
                 }
                 stage_bytes = next;
-                slot_budget = (size_t) surplus - stage_bytes;
+                slot_budget = (size_t) surplus - stage_bytes * n_stage;
             }
             double routed_share = -1.0;
             if (!common_expert_plan(moe_bufts[id], dev_tensors[id], slot_budget, &slot_used, &host_bytes, &stage_peak,
@@ -2782,56 +3228,44 @@ static void common_params_fit_impl(
                     " has no placement plan, abort");
             }
 
-
-
-            common_expert_log_static_staging(__func__, routed_share);
             if (stage_peak > stage_bytes) {
-
 
                 throw common_params_fit_exception(
                     "expert store: device " + std::to_string(id) + " needs " +
-                    std::to_string((stage_peak + MiB - 1)/MiB) + " MiB of staging for the host experts of one prefill batch (one region per expert tensor kind), but only " +
-                    std::to_string(stage_bytes/MiB) + " MiB fit (short by " +
+                    std::to_string((stage_peak + MiB - 1)/MiB) + " MiB of scratch for the host experts of one prefill batch (one region per expert tensor kind)"
+                    " and " + std::to_string(n_stage) + " CUDA streams stage on these weights, but only " +
+                    std::to_string(stage_bytes/MiB) + " MiB per stream fit (short by " +
                     std::to_string((stage_peak - stage_bytes + MiB - 1)/MiB) +
-                    " MiB); reduce the context size, use more devices or a lower quantization");
+                    " MiB per stream); reduce the context size, use more devices or a lower quantization");
             }
-            common_expert_set_budget(moe_bufts[id], slot_budget, stage_bytes);
-
+            set_limit(moe_bufts[id], slot_budget, stage_bytes, reserve_total);
 
             common_expert_record_plan(moe_bufts[id], slot_used, host_bytes);
 
-
-
-
-
-
-            const llama_memory_breakdown_data & mb = all_expert_store ? dmds_last[id].mb : dmds_cpu_moe[id].mb;
+            const llama_memory_breakdown_data & mb = mb_dev;
             const double hit = slot_used + host_bytes > 0
                 ? 100.0 * (double) slot_used / (double) (slot_used + host_bytes) : 0.0;
             const std::string range = dev_first[id] < 0 ? "none" :
                 std::to_string(dev_first[id]) + ".." + std::to_string(dev_last[id]) +
                 (dev_last[id] == (int) hp_ngl ? " (out)" : "");
-            LOG_INF("%s: device %zu (layers %s): dense %.0f MiB, context %.0f MiB, compute %.0f MiB, expert slots %.0f MiB (budget %.0f MiB), staging %.0f MiB, host complement %.0f MiB, decode hit %.0f%% (uniform)\n",
+            LOG_INF("%s: device %zu (layers %s): dense %.0f MiB, context %.0f MiB, compute %.0f MiB, expert slots %.0f MiB (budget %.0f MiB), scratch %.0f MiB, host complement %.0f MiB, decode hit %.0f%% (uniform), reserve %.0f MiB\n",
                 __func__, id, range.c_str(),
                 (double) mb.model/MiB, (double) mb.context/MiB, (double) mb.compute/MiB,
                 slot_used/1024.0/1024.0, slot_budget/1024.0/1024.0, stage_bytes/1024.0/1024.0,
-                host_bytes/1024.0/1024.0, hit);
-
-
-
-
+                host_bytes/1024.0/1024.0, hit, (double) reserve_total/1024.0/1024.0);
+            LOG_TRC("%s: device %zu: scratch reserved for %zu CUDA stream(s): %.0f MiB each, %.0f MiB in total\n",
+                __func__, id, n_stage, stage_bytes/1024.0/1024.0, (double) n_stage * stage_bytes/1024.0/1024.0);
 
             const size_t slot_slack    = slot_budget > slot_used  ? slot_budget - slot_used  : 0;
-            const size_t staging_slack = stage_bytes > stage_peak ? stage_bytes - stage_peak : 0;
-            LOG_TRC("%s: device %zu budget: margin %.0f MiB (user target), slot remainder %.0f MiB (whole experts), staging slack %.0f MiB; basis surplus %.0f MiB = free %.0f - accounted %.0f - margin %.0f\n",
+            const size_t scratch_slack = stage_bytes > stage_peak ? stage_bytes - stage_peak : 0;
+            LOG_TRC("%s: device %zu budget: margin %.0f MiB (user target), slot remainder %.0f MiB (whole experts), scratch slack %.0f MiB; basis surplus %.0f MiB = free %.0f - accounted %.0f - margin %.0f\n",
                 __func__, id,
-                margins[id]/1024.0/1024.0, slot_slack/1024.0/1024.0, staging_slack/1024.0/1024.0,
+                margins[id]/1024.0/1024.0, slot_slack/1024.0/1024.0, scratch_slack/1024.0/1024.0,
                 surplus/1024.0/1024.0, dmds_last[id].free/1024.0/1024.0, mem_final[id]/1024.0/1024.0, margins[id]/1024.0/1024.0);
             slot_budgets[id] = slot_budget;
             has_experts = true;
             host_complement += (int64_t) host_bytes;
         }
-
 
         if (has_experts) {
             size_t min_slot = SIZE_MAX;
@@ -2853,14 +3287,7 @@ static void common_params_fit_impl(
                 (max_slot - min_slot)/1024.0/1024.0);
         }
 
-
-
-
-
         if (all_expert_store) {
-
-
-
 
             std::vector<int> order(nd);
             for (size_t id = 0; id < nd; id++) {
@@ -2882,6 +3309,17 @@ static void common_params_fit_impl(
                 }
             }
 
+            int64_t arena_total = 0;
+            for (const size_t bytes : seq_size) {
+                arena_total += (int64_t) bytes;
+            }
+            if (arena_total != host_complement) {
+                throw std::runtime_error(
+                    "expert store host complement: the expert plan does not add up: the per tensor breakdown of the "
+                    "host arenas is " + std::to_string(arena_total/MiB) + " MiB, the plan says " +
+                    std::to_string(host_complement/MiB) + " MiB; abort");
+            }
+
             constexpr size_t max_nodes = 64;
             int64_t node_bytes[max_nodes] = {};
             int64_t node_avail[max_nodes] = {};
@@ -2891,24 +3329,69 @@ static void common_params_fit_impl(
             size_t  fail_bytes = 0;
             int64_t fail_avail = 0;
 
+            if (!gate_account.valid) {
+                throw std::runtime_error(
+                    "expert store host complement: the final placement has no host memory accounting, abort");
+            }
+            int64_t gate_mapped = gate_account.mapped;
+            const int64_t gate_pinned = gate_account.pinned;
+            const int64_t gate_ple    = gate_account.ple;
+            const int64_t gate_embd   = gate_account.embd;
 
+            const bool ple_read_before = mparams->ple_host_read;
+            if (ple_read_before) {
+                gate_mapped += gate_embd - gate_ple;
+            }
 
+            if (!ple_read_before) {
+                common_fit_ple_host_read(mparams, devs, seq_dev, seq_size, arena_total, &gate_mapped,
+                    gate_pinned, gate_ple, gate_embd, cache_ram_mib,  true);
+                if (mparams->ple_host_read) {
 
+                    return;
+                }
+            }
 
-            common_fit_ple_host_read(mparams, devs, seq_dev, seq_size, &host_fixed_mapped,
-                host_fixed_pinned, ple_bytes, embd_bytes, cache_ram_mib);
+            LOG_INF("%s: the host memory gate uses the fixed terms of measurement #%llu (%s) for the plan of the placement: mapped %.1f MiB, pinned %.1f MiB, n-gram table %.1f MiB, embedding %.1f MiB; the expert arenas are %.1f MiB\n",
+                __func__, (unsigned long long) gate_account.id,
+                gate_account.placement.empty() ? "no placement" : gate_account.placement.c_str(),
+                (double) gate_mapped/MiB, (double) gate_pinned/MiB,
+                (double) gate_ple/MiB, (double) gate_embd/MiB, (double) arena_total/MiB);
+
+            check_limit(__func__, arena_total, gate_mapped, gate_pinned,
+                "the layer placement");
 
             const int check = common_expert_check_host_nodes(devs, seq_dev, seq_size,
-                host_fixed_mapped, host_fixed_pinned, mparams->ple_host_read,
+                gate_mapped, gate_pinned, mparams->ple_host_read,
                 node_bytes, node_avail, node_ids, &n_nodes, &fail_node, &fail_bytes, &fail_avail);
+
+            if (check != 0 && n_nodes > 0) {
+                int64_t node_total = 0;
+                for (size_t n = 0; n < n_nodes; n++) {
+                    node_total += node_bytes[n];
+                }
+                const int64_t expected = common_fit_host_demand(arena_total, gate_mapped, gate_pinned);
+                if (node_total == arena_total) {
+
+                    LOG_TRC("%s: the nodes carry the expert arenas per tensor, the fixed terms are accounted per node in the plan\n",
+                        __func__);
+                } else if (node_total != expected) {
+                    throw std::runtime_error(
+                        "expert store host complement: the host memory accounting does not add up: the nodes need " +
+                        std::to_string(node_total/MiB) + " MiB, but the expert arenas (" + std::to_string(arena_total/MiB) +
+                        " MiB), the mapped weights (" + std::to_string(gate_mapped/MiB) + " MiB) and the pinned buffers (" +
+                        std::to_string(gate_pinned/MiB) + " MiB) add up to " + std::to_string(expected/MiB) + " MiB; abort");
+                }
+            }
+
             if (check < 0) {
 
                 const int64_t deficit = (int64_t) fail_bytes - fail_avail;
                 throw std::runtime_error(
                     "expert store host complement: the host arenas need " + std::to_string(fail_bytes/MiB) +
                     " MiB of NUMA node memory, the nodes hold " + std::to_string(fail_avail/MiB) +
-                    " MiB (including " + std::to_string(host_fixed_mapped/MiB) + " MiB mapped weights and " +
-                    std::to_string(host_fixed_pinned/MiB) + " MiB pinned buffers; short by " +
+                    " MiB (including " + std::to_string(gate_mapped/MiB) + " MiB mapped weights and " +
+                    std::to_string(gate_pinned/MiB) + " MiB pinned buffers; short by " +
                     std::to_string((deficit > 0 ? deficit : 0)/MiB) +
                     " MiB); per node: " + common_fit_host_nodes_per_node(node_bytes, node_avail, node_ids, n_nodes, MiB) +
                     "; reduce the context size, use more devices or a lower quantization");
@@ -2947,21 +3430,18 @@ static void common_params_fit_impl(
         }
     };
 
+    auto apply_expert_budgets_fixed = [&](const std::vector<ngl_t> & ngl_cur) {
+        const bool ple_read_before = mparams->ple_host_read;
+        apply_expert_budgets(ngl_cur);
+        if (mparams->ple_host_read && !ple_read_before) {
+            LOG_INF("%s: the n-gram table is read row by row: re-measuring the final placement with that graph\n", __func__);
+            apply_expert_budgets(ngl_cur);
+        }
+    };
 
-
-
-
-
-
-
-
-
-
-
-    auto balanced_expert_split = [&](std::vector<ngl_t> & ngl_out, std::vector<int64_t> & mem_out) {
+    auto balanced_expert_split = [&](std::vector<ngl_t> & ngl_out, std::vector<int64_t> & mem_out,
+                                      const std::vector<ngl_t> * = nullptr) {
         const uint32_t n_gpu_layers = hp_ngl + 1;
-
-
 
         auto split_layers = [&](const std::vector<int64_t> & weight, std::vector<uint32_t> & out) -> bool {
 
@@ -3024,8 +3504,6 @@ static void common_params_fit_impl(
         int64_t best_min = INT64_MIN;
         bool measured = false;
 
-
-
         std::vector<int64_t> fail_mem;
         int64_t fail_deficit = INT64_MAX;
 
@@ -3034,7 +3512,7 @@ static void common_params_fit_impl(
                 ngl_out[id].n_layer = layers[id];
                 ngl_out[id].n_part  = 0;
             }
-            mem_out = get_memory_for_layers(__func__, ngl_out, overflow_bufts);
+            mem_out = get_memory_for_layers(__func__, ngl_out, overflow_bufts).mem;
 
             bool fits = true;
             int64_t deficit = 0;
@@ -3049,7 +3527,6 @@ static void common_params_fit_impl(
                 fail_mem     = mem_out;
             }
             if (fits) {
-
 
                 int64_t worst = INT64_MAX;
                 for (size_t id = 0; id < nd; id++) {
@@ -3076,7 +3553,6 @@ static void common_params_fit_impl(
 
         if (!measured) {
 
-
             const std::vector<int64_t> & need = fail_mem.empty() ? mem_out : fail_mem;
             std::string detail;
             for (size_t id = 0; id < nd; id++) {
@@ -3095,11 +3571,10 @@ static void common_params_fit_impl(
             ngl_out[id].n_part  = 0;
         }
         mem_out = best_mem;
+        return true;
     };
 
-
-
-    if (user_ngl || user_ts) {
+    if (user_ts || user_ngl) {
         int64_t n_gpu = mparams->n_gpu_layers;
         if (n_gpu < 0 || n_gpu > (int64_t) hp_ngl + 1) {
             n_gpu = (int64_t) hp_ngl + 1;
@@ -3119,8 +3594,6 @@ static void common_params_fit_impl(
             }
         }
 
-
-
         std::vector<ngl_t> ngl_user(nd);
         {
             const uint32_t n_all       = hp_ngl + 1;
@@ -3139,26 +3612,22 @@ static void common_params_fit_impl(
             }
             for (uint32_t il = i_gpu_start; il < i_gpu_start + act_gpu; il++) {
                 const size_t id_dev = nd == 1 ? 0 :
-                    std::upper_bound(split.begin(), split.end(), float(il - i_gpu_start)/act_gpu) - split.begin();
+                    std::upper_bound(split.begin(), split.end(), llama_layer_split_fraction(il, i_gpu_start, act_gpu, hp_ngl)) - split.begin();
                 ngl_user[id_dev].n_layer++;
             }
         }
 
-        check_host_memory(ngl_user, overflow_bufts);
+                check_host_memory(ngl_user, overflow_bufts);
         set_ngl_tensor_split_tbo(ngl_user, overflow_bufts, *mparams, tensor_split, tensor_buft_overrides, true);
-        apply_expert_budgets();
+        apply_expert_budgets_fixed(ngl_user);
         return;
     }
-
-
-
-
 
     if (all_expert_store) {
         balanced_expert_split(ngl_per_device, mem);
         check_host_memory(ngl_per_device, overflow_bufts);
         set_ngl_tensor_split_tbo(ngl_per_device, overflow_bufts, *mparams, tensor_split, tensor_buft_overrides);
-        apply_expert_budgets();
+        apply_expert_budgets_fixed(ngl_per_device);
         return;
     }
 
@@ -3187,7 +3656,7 @@ static void common_params_fit_impl(
             ngl_per_device_high[id].n_part = size_t(id) < nd - 1 ? ngl_per_device_high[id].n_layer : ngl_per_device_high[id].n_layer - 1;
         }
         if (ngl_per_device_high[id].n_layer > 0) {
-            std::vector<int64_t> mem_high = get_memory_for_layers(__func__, ngl_per_device_high, overflow_bufts);
+            std::vector<int64_t> mem_high = get_memory_for_layers(__func__, ngl_per_device_high, overflow_bufts).mem;
             if (mem_high[id] > targets[id]) {
                 assert(ngl_per_device_high[id].n_layer > ngl_per_device[id].n_layer);
                 uint32_t delta = ngl_per_device_high[id].n_layer - ngl_per_device[id].n_layer;
@@ -3203,7 +3672,7 @@ static void common_params_fit_impl(
                         ngl_per_device_test[id].n_part += size_t(id) == nd - 1 && ngl_per_device_test[id].n_part == 0 ?
                             step_size - 1 : step_size; // the first layer is the output layer which must always be full
                     }
-                    const std::vector<int64_t> mem_test = get_memory_for_layers(__func__, ngl_per_device_test, overflow_bufts);
+                    const std::vector<int64_t> mem_test = get_memory_for_layers(__func__, ngl_per_device_test, overflow_bufts).mem;
 
                     if (mem_test[id] <= targets[id]) {
                         ngl_per_device = ngl_per_device_test;
@@ -3232,7 +3701,7 @@ static void common_params_fit_impl(
     if (hp_nex == 0 || global_surplus_cpu_moe <= 0) {
         check_host_memory(ngl_per_device, overflow_bufts);
         set_ngl_tensor_split_tbo(ngl_per_device, overflow_bufts, *mparams, tensor_split, tensor_buft_overrides);
-        apply_expert_budgets();
+        apply_expert_budgets_fixed(ngl_per_device);
         return;
     }
 
@@ -3261,7 +3730,7 @@ static void common_params_fit_impl(
             ngl_per_device_high[jd].n_part = 0;
         }
         size_t id_dense_start_high = nd - 1;
-        std::vector<int64_t> mem_high = get_memory_for_layers(__func__, ngl_per_device_high, overflow_bufts);
+        std::vector<int64_t> mem_high = get_memory_for_layers(__func__, ngl_per_device_high, overflow_bufts).mem;
 
         if (mem_high[id] > targets[id]) {
             assert(ngl_per_device_high[id].n_full() >= ngl_per_device[id].n_full());
@@ -3286,7 +3755,7 @@ static void common_params_fit_impl(
                         break;
                     }
                 }
-                const std::vector<int64_t> mem_test = get_memory_for_layers(__func__, ngl_per_device_test, overflow_bufts);
+                const std::vector<int64_t> mem_test = get_memory_for_layers(__func__, ngl_per_device_test, overflow_bufts).mem;
 
                 if (mem_test[id] <= targets[id]) {
                     ngl_per_device = ngl_per_device_test;
@@ -3312,9 +3781,6 @@ static void common_params_fit_impl(
                 __func__, id, ngl_per_device[id].n_layer, ngl_per_device[id].n_part, id_dense_start);
         }
 
-
-
-
         if (id_dense_start < nd && ngl_per_device[id_dense_start].n_part > 0 &&
                 ngl_per_device[id_dense_start].n_layer > (id < nd - 1 ? 0 : 1)) {
             std::vector<ngl_t> ngl_per_device_test = ngl_per_device;
@@ -3332,7 +3798,7 @@ static void common_params_fit_impl(
                 overflow_bufts_test[id] = ggml_backend_dev_buffer_type(devs[id + 1]);
             }
             LOG_TRC("%s: trying to fit one extra layer with overflow_type=LAYER_FRACTION_UP\n", __func__);
-            std::vector<int64_t> mem_test = get_memory_for_layers(__func__, ngl_per_device_test, overflow_bufts_test);
+            std::vector<int64_t> mem_test = get_memory_for_layers(__func__, ngl_per_device_test, overflow_bufts_test).mem;
             if (mem_test[id] < targets[id] && (id + 1 == nd || mem_test[id + 1] < targets[id + 1])) {
                 ngl_per_device = ngl_per_device_test;
                 overflow_bufts = overflow_bufts_test;
@@ -3343,7 +3809,7 @@ static void common_params_fit_impl(
 
                 ngl_per_device_test[id].overflow_type = LAYER_FRACTION_GATE;
                 LOG_TRC("%s: trying to fit one extra layer with overflow_type=LAYER_FRACTION_GATE\n", __func__);
-                mem_test = get_memory_for_layers(__func__, ngl_per_device_test, overflow_bufts_test);
+                mem_test = get_memory_for_layers(__func__, ngl_per_device_test, overflow_bufts_test).mem;
                 if (mem_test[id] < targets[id] && (id + 1 == nd || mem_test[id + 1] < targets[id + 1])) {
                     ngl_per_device = ngl_per_device_test;
                     overflow_bufts = overflow_bufts_test;
@@ -3355,7 +3821,7 @@ static void common_params_fit_impl(
             } else {
                 ngl_per_device_test[id].overflow_type = LAYER_FRACTION_ATTN;
                 LOG_TRC("%s: trying to fit one extra layer with overflow_type=LAYER_FRACTION_ATTN\n", __func__);
-                mem_test = get_memory_for_layers(__func__, ngl_per_device_test, overflow_bufts_test);
+                mem_test = get_memory_for_layers(__func__, ngl_per_device_test, overflow_bufts_test).mem;
                 if (mem_test[id] < targets[id] && (id + 1 == nd || mem_test[id + 1] < targets[id + 1])) {
                     ngl_per_device = ngl_per_device_test;
                     overflow_bufts = overflow_bufts_test;
@@ -3383,7 +3849,7 @@ static void common_params_fit_impl(
 
     check_host_memory(ngl_per_device, overflow_bufts);
     set_ngl_tensor_split_tbo(ngl_per_device, overflow_bufts, *mparams, tensor_split, tensor_buft_overrides);
-    apply_expert_budgets();
+    apply_expert_budgets_fixed(ngl_per_device);
 }
 
 enum common_params_fit_status common_fit_params(
@@ -3400,12 +3866,7 @@ enum common_params_fit_status common_fit_params(
         ggml_log_level log_level) {
     const int64_t t0_us = llama_time_us();
 
-
-
     common_fit_log_memory_stage(nullptr, nullptr);
-
-
-
 
     std::vector<size_t> margins_layer(llama_max_devices());
     for (size_t i = 0; i < margins_layer.size(); i++) {
@@ -3642,7 +4103,7 @@ void common_fit_print(
     uint32_t hp_ngl = 0; // hparams.n_gpu_layers
     uint32_t hp_nct = 0; // hparams.n_ctx_train
     uint32_t hp_nex = 0; // hparams.n_expert
-    uint32_t hp_neu = 0; // hparams.n_expert_used
+    uint32_t hp_neu = 0;  
 
     auto dmd = common_get_device_memory_data_impl(path_model, mparams, cparams, devs, hp_ngl, hp_nct, hp_nex, hp_neu, GGML_LOG_LEVEL_ERROR);
     GGML_ASSERT(dmd.size() == devs.size() + 1);

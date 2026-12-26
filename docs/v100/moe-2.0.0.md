@@ -11,7 +11,8 @@
 ## 概要
 
 - **模型**：结构与能力见官方模型卡 [Qwen/Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next)（原生上下文 262144，带视觉编码器）；本项目只测了文字输入。
-- **多卡与主机内存**：用 `--split-mode tensor` 多卡运行；显存放不下的部分自动放在主机内存、仍由 GPU 计算，不需要 `--n-cpu-moe` / `-ot`。卡越少，需要的主机内存越多（见“[主机内存、显存与启动](#主机内存显存与启动)”）。
+- **多卡与主机内存**：用 `-sm group --device-groups W0,W1` 多卡分组运行（**不要用 `--split-mode tensor` / `--tensor-split`**，那是 27B 的形态）；显存放不下的部分自动放在主机内存、仍由 GPU 计算，不需要 `--n-cpu-moe` / `-ot`。卡越少，需要的主机内存越多（见“[主机内存、显存与启动](#主机内存显存与启动)”）。
+- **分组模式的硬前提**：至少 **4 张物理卡**、**每组至少 2 张**、**宽度之和等于卡数**；自动识别（不写 `--device-groups`）还要求两组之间**无直连**。不满足时本模型不会启用分组布局（仍能起服，但分组布局不生效）；**2 卡建议直接用 `--split-mode tensor --tensor-split`**。公布成绩是 **6 卡 `3,3`** 口径（2 / 4 / 8 卡未在 2.0.3 重测）。**显式宽度不做拓扑核查**——只校验「每组 ≥2 且和=卡数」，不校验两组之间有没有直连；只有省略宽度走自动识别时才要求两组无直连。所以 4 卡 `2,2` / 8 卡 `4,4` 要按**真实分组宽度**写：写错不会被拒，但会跨直连分组，公布成绩不成立。
 - **专家路由画像**：`--expert-profile` 让常用的专家优先留在显存，速度更快（见“[专家路由画像](#专家路由画像)”）。
 - **MTP 投机解码**：`--spec-type draft-mtp` 用模型自带的 MTP 层起草，提高吐字速度；输出由主模型决定。
 
@@ -19,16 +20,16 @@
 
 ## 实测数据
 
-当前版本 2.0.1.2，IBM AC922 标准测试机，上下文 262144，真实代码，每档新起服务：
+2.0.3 四场景实测（Qwen3.8-Flash-Next，带投机 MTP-6 + 有界查找 15，挂 `--mmproj`，单位 tok/s，预填充 / 吐字）：
 
-| 配置 | 约 20 万 token：预填充 / 吐字（tok/s） | 约 1.6 万 token：预填充 / 吐字（tok/s） | 口径 |
-|---|---|---|---|
-| 6 × V100-16GB（命令 A，草稿换成 shared-Q8_0） | 3402 / 122.5 | 2805 / 140.5 | 温度 0、不开思考（2.0.1.1 实测，本版未复测） |
-| 2 × V100-16GB，同一 CPU 插槽（命令 C，块 2048） | 1155.5 / 43.6 | 1084.6 / 42.7 | 思考模式 + 模型卡官方采样参数 + 视觉模块 + MTP-3 |
+| 平台 | 短题改写 `edit1` | 写代码 `code1` | 写文章 `prose2` | 200K 长上下文续写 |
+|---|---|---|---|---|
+| **AC922**（IBM POWER9，6 × V100-16GB，双分组 3+3） | **832.91 / 244.88** | **189.34 / 147.24** | **360.88 / 88.16** | **9122.90 / 79.56** |
+| **x86_64**（X86-1，6 × V100-32GB，双分组 3+3；借用机参考） | **845.74 / 377.23** | **167.89 / 164.09** | **354.83 / 110.14** | **8965.98 / 89.57** |
 
-- 两行口径不同，速度不能直接比较。
-- 2 卡改用块 4096（`-b 4096 -ub 4096`）时，约 20 万 token 预填充 2151.7 tok/s、吐字 41.5 tok/s：预填充更快，吐字略慢。
-- 测试条件、与同类项目的同场对比与历次版本的数据见[历次实测数据](benchmarks.md#2012)。
+- 口径：`-sm group --device-groups 3,3`、`-c 262144`（短题 `-c 204800`）、`-b/-ub 4096`、`-ctk q8_0 -ctv q8_0`、`-fa on -np 1`、温度 0、关闭思考、挂 `mmproj-F16`；每格多次取中位。
+- 台账出处：AC922 实测；x86 实测。
+- **2 卡 / 4 卡 / 8 卡未在 2.0.3 重测**；公布成绩为 **6 卡 `3,3`** 口径。历史 2.0.1.2 数据（约 20 万 token 预填充 3402 / 吐字 122.5 等）见[历次实测数据](benchmarks.md#2012)。
 
 ---
 
@@ -84,11 +85,12 @@ Qwen 官方模型卡（[Qwen/Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwe
 ```bash
 CUDA_VISIBLE_DEVICES=0,1,2,3,4,5 numactl --membind=0,8 ./build/bin/llama-server \
   -m ./models/UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf -ngl 999 \
-  --split-mode tensor \
-  -c 262144 -np 1 -fa on -ctk q8_0 -ctv q8_0 -b 2048 -ub 2048 --jinja \
+  -sm group --device-groups 3,3 \
+  -c 262144 -b 4096 -ub 4096 -np 1 -fa on -ctk q8_0 -ctv q8_0 --jinja --reasoning off \
   --expert-profile ./models/flash-next-profile.txt \
   --model-draft ./models/MTP/mtp-Qwen3.8-Flash-Next-shared-Q4_K_M.gguf \
-  --spec-type draft-mtp --spec-draft-n-max 3 --spec-draft-ubatch 256 --spec-draft-sampling greedy \
+  --spec-type draft-mtp --spec-draft-n-max 6 --spec-lookup-chain 15 \
+  --mmproj ./models/mmproj-F16.gguf \
   --host 127.0.0.1 --port 8080 --metrics
 ```
 
@@ -101,7 +103,7 @@ CUDA_VISIBLE_DEVICES=0,1,2,3,4,5 numactl --membind=0,8 ./build/bin/llama-server 
 
 ### C. 2 卡 16 GB（AC922），同一 CPU 插槽的两张卡
 
-2.0.1.1 起 2 卡可用，2.0.1.2 起推荐这条命令（本版实测配置）。
+2.0.1.1 起 2 卡可用，2.0.1.2 起推荐这条命令（本版实测配置）。**实测（ac922-1，tiny）**：显式 `1,1` 宽度**能起服**，但**不满足分组布局资格（至少 4 张物理卡、每组至少 2 张），日志里不出现分组布局的启用行**；**省略宽度走自动识别会失败**（提示两组各至少 2 张卡，退出码 1）。**2 卡建议用张量并行**（下面的命令）。
 
 ```bash
 CUDA_VISIBLE_DEVICES=0,1 numactl --membind=0,8 ./build/bin/llama-server \
@@ -130,6 +132,50 @@ CUDA_VISIBLE_DEVICES=0,1 numactl --membind=0,8 ./build/bin/llama-server \
 
 ---
 
+## Qwen4-35B-A3B（UD-Q4_K_XL + 内嵌 MTP）
+
+Qwen4 与 Qwen3.8-Flash-Next 同架构族，切分方式相同（`-sm group --device-groups W0,W1`），但**权重文件内自带 MTP 尾块，不需要外部草稿**：命令里只写 `--spec-type draft-mtp --spec-draft-n-max 3`，**不写 `--model-draft`**。
+
+### 模型下载
+
+| 用途 | 文件 | 大小 | 魔搭 ModelScope | Hugging Face |
+|---|---|---|---|---|
+| 目标模型（2 分片） | `UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf` | 24,719,106,144 B | [unsloth/Qwen4-35B-A3B-GGUF](https://modelscope.cn/models/unsloth/Qwen4-35B-A3B-GGUF)（固定修订 `0cf55b45d14d0748b18b60b317acef3f8acf6091`） | [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF)（与魔搭同一份文件，LFS sha256 相同） |
+| 目标模型（第 2 片） | `UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf` | 11,520,258,240 B | 同上 | 同上 |
+| 视觉模块（可选） | `mmproj-BF16.gguf` | 902,822,144 B | 同上 | 同上 |
+
+- 两片放同一目录，启动 `-m` 指第 1 片；**权重内自带 MTP，不需要外部草稿**。
+- **HF 侧与魔搭是同一份文件**（`unsloth/Qwen4-35B-A3B-GGUF` 的 `UD-Q4_K_XL` 两片与 `mmproj-BF16.gguf`，LFS sha256 与本页实测逐字节相同）。
+
+```bash
+# 魔搭（国内优先）
+base=https://modelscope.cn/models/unsloth/Qwen4-35B-A3B-GGUF/resolve/0cf55b45d14d0748b18b60b317acef3f8acf6091
+mkdir -p models/UD-Q4_K_XL
+for f in UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-0000{1,2}-of-00002.gguf mmproj-BF16.gguf; do
+  wget -c -O models/$f $base/$f
+done
+# Hugging Face（海外，与魔搭同一份文件）
+# base=https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main
+```
+
+### A. 6 卡 16 GB（AC922），上下文 262144
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1,2,3,4,5 numactl --membind=0,8 ./build/bin/llama-server \
+  -m ./models/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf -ngl 999 \
+  -sm group --device-groups 3,3 \
+  -c 262144 -b 4096 -ub 4096 -np 1 -fa on -ctk q8_0 -ctv q8_0 --jinja --reasoning off \
+  --spec-type draft-mtp --spec-draft-n-max 3 \
+  --mmproj ./models/mmproj-BF16.gguf \
+  --host 127.0.0.1 --port 8080 --metrics
+```
+
+- **不要用 `--split-mode tensor` / `--tensor-split`**（那是 27B 的形态，用在 Qwen4 上会让公布成绩作废甚至起不来）；**不要加 `-fit off`**（这一族 MoE（Qwen4-35B-A3B / Qwen3.8-Flash-Next）的专家并行模式下会直接加载失败）；**不要删 `--spec-…`**（去掉投机吐字明显变慢）。
+- x86 去掉 `numactl` 一段；`--device-groups` 按程序可见设备顺序给出各组卡数（6 卡 `3,3`，5 卡分 2+3 写 `2,3`）。
+- 详细四场景成绩见[主页 README](../../README.md)与[历次实测数据](benchmarks.md)。
+
+---
+
 ## MTP 草稿窗口
 
 自 2.0.0 起提供。`--spec-draft-window N`（环境变量 `LLAMA_ARG_SPEC_DRAFT_WINDOW`）：MTP 草稿只看最近 N 个位置。默认 `32768`，`0` 表示看全部位置，负数在启动时报参数错误。
@@ -147,7 +193,7 @@ llama-server ... --spec-type draft-mtp -md <草稿文件> --spec-draft-window 81
 
 ## --fit-mmproj
 
-2.0.1 新增。`--fit-mmproj on|off`（环境变量 `LLAMA_ARG_FIT_MMPROJ`，默认 `on`）：用 `--fit` 自动规划显存时，是否给多模态投影器（mmproj）留出显存；设为 `off` 时需要自己用 `--fit-target` 留出。张量并行（`--split-mode tensor`，本页所有命令）下本参数不起作用。
+2.0.1 新增。`--fit-mmproj on|off`（环境变量 `LLAMA_ARG_FIT_MMPROJ`，默认 `on`）：用 `--fit` 自动规划显存时，是否给多模态投影器（mmproj）留出显存；设为 `off` 时需要自己用 `--fit-target` 留出。张量并行（27B 详情页所有命令）下本参数不起作用。
 
 ---
 
@@ -191,7 +237,7 @@ llama-server ... --spec-type draft-mtp -md <草稿文件> --spec-draft-window 81
 
 编译方法与 [27B 页](27b.md#编译) 相同；生成画像的脚本还要用到 `llama-perplexity`：`cmake --build build -j --target llama-server llama-quantize llama-perplexity`。
 
-Docker 镜像 `ghcr.io/1115714829/llama.cpp-v100:2.0.1.1` 的用法见 [27B 页的 Docker 一节](27b.md#docker)，Qwen3.8-Flash-Next 在 Docker 下没有实测。必须加 `--ulimit memlock=-1`，宿主机要有足够的主机内存；画像文件放进挂载的模型目录。镜像里没有 `llama-perplexity`，用校准文本生成画像要在源码编译的环境里做，`--dump-expert-routing` 可以在容器里用。
+Docker 镜像 `ghcr.io/1115714829/llama.cpp-v100:2.0.3.1` 的用法见 [27B 页的 Docker 一节](27b.md#docker)，Qwen3.8-Flash-Next 在 Docker 下没有实测。必须加 `--ulimit memlock=-1`，宿主机要有足够的主机内存；画像文件放进挂载的模型目录。镜像里没有 `llama-perplexity`，用校准文本生成画像要在源码编译的环境里做，`--dump-expert-routing` 可以在容器里用。
 
 - **D. Docker，6 × V100-16GB，AC922（podman）**：按 27B 页命令 C 准备 podman 与 CDI，镜像名之后换成本页命令 A 从 `-m` 开始的参数，模型与画像路径改成 `/models/...`，去掉 `--host 127.0.0.1`。
 - **E. Docker，4 × V100-32GB，x86**：同上，按 27B 页命令 D（`--gpus all`，不设 `LLAMA_NUMA_MEMBIND`）。

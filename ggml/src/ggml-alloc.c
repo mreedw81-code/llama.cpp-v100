@@ -392,7 +392,6 @@ static size_t ggml_dyn_tallocr_max_size(struct ggml_dyn_tallocr * alloc, int chu
     return chunk < alloc->n_chunks ? alloc->chunks[chunk]->max_size : 0;
 }
 
-
 // virtual buffer with contiguous memory range, split into multiple backend buffers (chunks)
 
 struct vbuffer {
@@ -450,7 +449,6 @@ static void ggml_vbuffer_reset(struct vbuffer * buf) {
         ggml_backend_buffer_reset(buf->chunks[i]);
     }
 }
-
 
 /////////////////////////////////////
 
@@ -999,15 +997,22 @@ static bool ggml_gallocr_node_needs_realloc(ggml_gallocr_t galloc, struct ggml_t
     if (!node->data && !node->view_src) {
         // If we previously had data but don't now then reallocate
         if (talloc->buffer_id < 0) {
+            GGML_LOG_INFO("galloc reject missing allocation: tensor=%s op=%s\n", node->name, ggml_op_name(node->op));
             return false;
         }
         node_size = ggml_backend_buft_get_alloc_size(galloc->bufts[talloc->buffer_id], node);
     }
-    return talloc->size_max >= node_size;
+    if (node_size > talloc->size_max) {
+        GGML_LOG_INFO("galloc reject capacity: tensor=%s op=%s buffer=%d need=%zu reserved=%zu\n",
+                node->name, ggml_op_name(node->op), talloc->buffer_id, node_size, talloc->size_max);
+        return false;
+    }
+    return true;
 }
 
 static bool ggml_gallocr_needs_realloc(ggml_gallocr_t galloc, struct ggml_cgraph * graph) {
     if (galloc->n_nodes != graph->n_nodes) {
+        GGML_LOG_INFO("galloc reject nodes: reserved=%d requested=%d\n", galloc->n_nodes, graph->n_nodes);
 #ifndef NDEBUG
         GGML_LOG_DEBUG("%s: graph has different number of nodes\n", __func__);
 #endif
@@ -1015,15 +1020,12 @@ static bool ggml_gallocr_needs_realloc(ggml_gallocr_t galloc, struct ggml_cgraph
     }
 
     if (galloc->n_leafs != graph->n_leafs) {
+        GGML_LOG_INFO("galloc reject leafs: reserved=%d requested=%d\n", galloc->n_leafs, graph->n_leafs);
 #ifndef NDEBUG
         GGML_LOG_DEBUG("%s: graph has different number of leafs\n", __func__);
 #endif
         return true;
     }
-
-
-
-
 
     for (int i = 0; i < graph->n_leafs; i++) {
         struct ggml_tensor * leaf = graph->leafs[i];
@@ -1145,6 +1147,24 @@ size_t ggml_gallocr_get_buffer_size(ggml_gallocr_t galloc, int buffer_id) {
     }
 
     return ggml_vbuffer_size(galloc->buffers[buffer_id]);
+}
+
+ggml_backend_buffer_t ggml_gallocr_get_buffer(ggml_gallocr_t galloc, int buffer_id) {
+    GGML_ASSERT(buffer_id >= 0 && buffer_id < galloc->n_buffers);
+    struct vbuffer * vbuf = galloc->buffers[buffer_id];
+    if (vbuf == NULL) {
+        return NULL;
+    }
+    ggml_backend_buffer_t best = NULL;
+    size_t best_size = 0;
+    for (int i = 0; i < GGML_VBUFFER_MAX_CHUNKS && vbuf->chunks[i] != NULL; ++i) {
+        const size_t sz = ggml_backend_buffer_get_size(vbuf->chunks[i]);
+        if (sz > best_size) {
+            best = vbuf->chunks[i];
+            best_size = sz;
+        }
+    }
+    return best;
 }
 
 // utils

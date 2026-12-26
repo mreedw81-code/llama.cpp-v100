@@ -7,6 +7,33 @@
 
 #include <cstdint>
 
+struct moe_grouped_q6_lane {
+    int lo[2], hi[2], sc[2], bo, qi;
+    float d;
+    __device__ __forceinline__ moe_grouped_q6_lane(const block_q6_K * w, int i) {
+        bo=4*(i/16)+(i%16)/8; qi=i%8;
+        const int so=8*(i/16)+(i%16)/4;
+        d=__half2float(w->d);
+#pragma unroll
+        for(int j=0;j<2;++j) {
+            const int v=get_int_b2(w->ql,i+j);
+            const int h=get_int_b2(w->qh,8*(i/16)+i%8+j)>>(2*((i%16)/8));
+            lo[j]=int(((((v & 0x0f0f0f0f) | ((h<<4)&0x30303030)) | 0x80808080u)-0x20202020u)^0x80808080u);
+            hi[j]=int((((((v>>4)&0x0f0f0f0f) | (h&0x30303030)) | 0x80808080u)-0x20202020u)^0x80808080u);
+        }
+        sc[0]=w->scales[so]; sc[1]=w->scales[so+4];
+    }
+    __device__ __forceinline__ float dot(const block_q8_1 * y) const {
+        const auto & a=y[bo]; const auto & b=y[bo+2];
+        const int p=ggml_cuda_dp4a(lo[1],get_int_b4(a.qs,qi+1),ggml_cuda_dp4a(lo[0],get_int_b4(a.qs,qi),0));
+        const int q=ggml_cuda_dp4a(hi[1],get_int_b4(b.qs,qi+1),ggml_cuda_dp4a(hi[0],get_int_b4(b.qs,qi),0));
+        float f=0.0f;
+        f+=__low2float(a.ds)*(p*sc[0]);
+        f+=__low2float(b.ds)*(q*sc[1]);
+        return d*f;
+    }
+};
+
 // Grouped-expert MUL_MAT_ID kernel for Volta (sm_70).
 //
 // The kernel structure follows Strata's src/kernels/cuda/s2_expert_grouped.cu (MIT license):
@@ -40,10 +67,6 @@ MOE_GROUPED_TRAITS(GGML_TYPE_Q6_K, QK_K,  QI6_K, VDR_Q6_K_Q8_1_MMVQ, block_q6_K,
 MOE_GROUPED_TRAITS(GGML_TYPE_Q5_1, QK5_1, QI5_1, VDR_Q5_1_Q8_1_MMVQ, block_q5_1, vec_dot_q5_1_q8_1)
 MOE_GROUPED_TRAITS(GGML_TYPE_Q8_0, QK8_0, QI8_0, VDR_Q8_0_Q8_1_MMVQ, block_q8_0, vec_dot_q8_0_q8_1)
 
-
-
-
-
 template <ggml_type type, int ROWS, int CT, bool expert_store>
 __launch_bounds__(256, 1)
 static __global__ void moe_grouped_kernel(
@@ -67,8 +90,6 @@ static __global__ void moe_grouped_kernel(
         return;
     }
 
-
-
     const char * expert_base;
     if constexpr (expert_store) {
         expert_base = expert_ptrs[expert];
@@ -80,7 +101,6 @@ static __global__ void moe_grouped_kernel(
     const int warp   = threadIdx.x / 32;
     const int nwarps = blockDim.x / 32;
     const int row0   = blockIdx.x * ROWS;
-
 
     constexpr int blocks_per_iter = vdr * 32 / qi;
     const int     kbx0            = lane / (qi / vdr);
@@ -109,13 +129,24 @@ static __global__ void moe_grouped_kernel(
             float acc[CT] = {0.0f};
             for (int kbx = kbx0; kbx < nblocks_weight; kbx += blocks_per_iter) {
 
-
                 const char * wb = wrow + (size_t) kbx * bs;
+                if constexpr (type == GGML_TYPE_Q6_K && ROWS == 64 && CT == 16 && !expert_store) {
+
+                    const moe_grouped_q6_lane w(reinterpret_cast<const block_q6_K *>(wb), kqs0);
 #pragma unroll
-                for (int e = 0; e < CT; ++e) {
-                    if (e < cg_n) {
-                        const block_q8_1 * y = sh_q + e * nblocks_row_q8;
-                        acc[e] += moe_grouped_traits<type>::dot(wb, &y[kbx * (qk / QK8_1)], 0, kqs0);
+                    for (int e = 0; e < CT; ++e) {
+                        if (e < cg_n) {
+                            acc[e] += w.dot(sh_q + e * nblocks_row_q8 + kbx * (QK_K / QK8_1));
+                        }
+                    }
+                    continue;
+                } else {
+#pragma unroll
+                    for (int e = 0; e < CT; ++e) {
+                        if (e < cg_n) {
+                            const block_q8_1 * y = sh_q + e * nblocks_row_q8;
+                            acc[e] += moe_grouped_traits<type>::dot(wb, &y[kbx * (qk / QK8_1)], 0, kqs0);
+                        }
                     }
                 }
             }
@@ -132,7 +163,6 @@ static __global__ void moe_grouped_kernel(
         }
     }
 }
-
 
 bool ggml_cuda_moe_grouped_mul_mat_id_supported(const ggml_tensor * dst, const int cc) {
     const ggml_tensor * src0 = dst->src[0];
@@ -155,11 +185,6 @@ bool ggml_cuda_moe_grouped_mul_mat_id_supported(const ggml_tensor * dst, const i
         default:
             return false;
     }
-
-
-
-
-
 
     if (dst->ne[2] <= MOE_GROUPED_MAX_TOKENS) {
         return false;
@@ -206,7 +231,6 @@ static void moe_grouped_launch_ct(
     const dim3 grid((nrows_x + ROWS - 1) / ROWS, n_experts);
     const dim3 block(256);
 
-
 #if !defined(GGML_USE_HIP)
     CUDA_CHECK(cudaFuncSetAttribute((moe_grouped_kernel<type, ROWS, CT, expert_store>),
         cudaFuncAttributeMaxDynamicSharedMemorySize, (int) nbytes_shared));
@@ -224,15 +248,17 @@ static void moe_grouped_launch(
         const int64_t nb01, const int64_t nb02, const int64_t dst_stride_col, const int n_experts, cudaStream_t stream,
         const char * const * expert_ptrs, const int64_t ncols_avg) {
 
-
-
-
-
-
     const size_t smpbo = ggml_cuda_info().devices[ggml_cuda_get_device()].smpbo;
     const bool prefill = ncols_avg > MOE_GROUPED_CT_DECODE &&
         (size_t) MOE_GROUPED_CT_PREFILL * nblocks_row_q8 * sizeof(block_q8_1) <= smpbo;
 
+    if constexpr (type == GGML_TYPE_Q6_K && !expert_store) {
+        if (prefill && nblocks_weight == 2) {
+            moe_grouped_launch_ct<type, 64, 16, expert_store>(vx, expert_bounds, ids_dst, ids_src1, xq, dst,
+                nrows_x, nblocks_weight, nblocks_row_q8, nb01, nb02, dst_stride_col, n_experts, stream, expert_ptrs);
+            return;
+        }
+    }
     if (prefill) {
         moe_grouped_launch_ct<type, 64, MOE_GROUPED_CT_PREFILL, expert_store>(vx, expert_bounds, ids_dst, ids_src1, xq, dst,
             nrows_x, nblocks_weight, nblocks_row_q8, nb01, nb02, dst_stride_col, n_experts, stream, expert_ptrs);
@@ -241,8 +267,6 @@ static void moe_grouped_launch(
             nrows_x, nblocks_weight, nblocks_row_q8, nb01, nb02, dst_stride_col, n_experts, stream, expert_ptrs);
     }
 }
-
-
 
 template <ggml_type type>
 static void moe_grouped_launch_dispatch(
@@ -278,16 +302,11 @@ bool ggml_cuda_moe_grouped_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tens
 
     cudaStream_t stream = ctx.stream();
 
-
-
     const int64_t nblocks_row_q8 = GGML_PAD(ne10, MATRIX_ROW_PADDING) / QK8_1;
     const int64_t nbytes_shared  = MOE_GROUPED_CT_DECODE * nblocks_row_q8 * (int64_t) sizeof(block_q8_1);
     if (nbytes_shared > (int64_t) ggml_cuda_info().devices[ggml_cuda_get_device()].smpbo) {
         return false;
     }
-
-
-
 
     const int64_t n_experts = ggml_cuda_mul_mat_id_n_expert_density(dst);
     const int64_t ncols_avg = (ne12 * n_expert_used + n_experts - 1) / n_experts;
@@ -297,12 +316,7 @@ bool ggml_cuda_moe_grouped_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tens
     ggml_cuda_pool_alloc<int32_t> expert_bounds(ctx.pool(), ne02 + 1);
     ggml_cuda_pool_alloc<int32_t> expert_fill(ctx.pool(), ne02);
 
-
-
-
     const ggml_cuda_expert_lut lut = ggml_cuda_mul_mat_id_lut(ctx, dst);
-
-
 
     if (ggml_mul_mat_id_is_expert_parallel(dst) && ctx.moe_reduce_local_slots != dst) {
 
@@ -317,11 +331,10 @@ bool ggml_cuda_moe_grouped_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tens
         const int sis1 = nb12 / nb11;
 
         ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data, ids_src1.get(), ids_dst.get(),
-            expert_bounds.get(), expert_fill.get(), ne02, ne12, n_expert_used, ne11, si1, sis1, /*write_inverse =*/false,
+            expert_bounds.get(), expert_fill.get(), ne02, ne12, n_expert_used, ne11, si1, sis1,  false,
             lut, stream);
         CUDA_CHECK(cudaGetLastError());
     }
-
 
     const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
     ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool(), ne11*ne12 * ne10_padded * sizeof(block_q8_1) / QK8_1);

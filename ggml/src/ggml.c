@@ -328,7 +328,6 @@ void ggml_log_callback_default(enum ggml_log_level level, const char * text, voi
 //#define GGML_SOFT_MAX_ACCELERATE
 #endif
 
-
 // the thread sanitizer does not intercept vm_allocate and vm_deallocate, so it produces false positives
 #if defined(__has_feature)
 #if __has_feature(thread_sanitizer)
@@ -412,7 +411,6 @@ void ggml_aligned_free(void * ptr, size_t size) {
     free(ptr);
 #endif
 }
-
 
 inline static void * ggml_malloc(size_t size) {
     if (size == 0) {
@@ -502,8 +500,6 @@ int64_t ggml_bf16_to_fp16_row(const ggml_bf16_t * x, ggml_fp16_t * y, int64_t n)
     for (int64_t i = 0; i < n; ++i) {
         float f = GGML_BF16_TO_FP32(x[i]);
 
-
-
         if (f > 65504.0f && !isinf(f)) {
             f = 65504.0f;
             n_clamped++;
@@ -565,9 +561,6 @@ static BOOL CALLBACK ggml_time_init_once(PINIT_ONCE once, PVOID param, PVOID *ct
     QueryPerformanceFrequency(&t);
     timer_freq = t.QuadPart;
 
-    // The multiplication by 1000 or 1000000 below can cause an overflow if timer_freq
-    // and the uptime is high enough.
-    // We subtract the program start time to reduce the likelihood of that happening.
     QueryPerformanceCounter(&t);
     timer_start = t.QuadPart;
 
@@ -580,12 +573,12 @@ void ggml_time_init(void) {
 int64_t ggml_time_ms(void) {
     LARGE_INTEGER t;
     QueryPerformanceCounter(&t);
-    return ((t.QuadPart-timer_start) * 1000) / timer_freq;
+    return (int64_t) (((double) (t.QuadPart - timer_start) / timer_freq) * 1000);
 }
 int64_t ggml_time_us(void) {
     LARGE_INTEGER t;
     QueryPerformanceCounter(&t);
-    return ((t.QuadPart-timer_start) * 1000000) / timer_freq;
+    return (int64_t) (((double) (t.QuadPart - timer_start) / timer_freq) * 1000000);
 }
 #else
 void ggml_time_init(void) {}
@@ -794,6 +787,14 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
         .is_quantized             = true,
         .to_float                 = (ggml_to_float_t) dequantize_row_nvfp4,
         .from_float_ref           = (ggml_from_float_t)quantize_row_nvfp4_ref,
+    },
+    [GGML_TYPE_F8_E4M3] = {
+        .type_name                = "f8_e4m3",
+        .blck_size                = 1,
+        .type_size                = sizeof(ggml_fp8_e4m3_t),
+        .is_quantized             = false,
+        .to_float                 = (ggml_to_float_t) dequantize_row_f8_e4m3,
+        .from_float_ref           = (ggml_from_float_t) quantize_row_f8_e4m3_ref,
     },
     [GGML_TYPE_Q2_K] = {
         .type_name                = "q2_K",
@@ -1302,7 +1303,6 @@ static_assert(GGML_GLU_OP_COUNT == 7, "GGML_GLU_OP_COUNT != 7");
 static_assert(sizeof(struct ggml_object)%GGML_MEM_ALIGN == 0, "ggml_object size must be a multiple of GGML_MEM_ALIGN");
 static_assert(sizeof(struct ggml_tensor)%GGML_MEM_ALIGN == 0, "ggml_tensor size must be a multiple of GGML_MEM_ALIGN");
 
-
 ////////////////////////////////////////////////////////////////////////////////
 
 void ggml_print_object(const struct ggml_object * obj) {
@@ -1480,6 +1480,7 @@ enum ggml_type ggml_ftype_to_ggml_type(enum ggml_ftype ftype) {
         case GGML_FTYPE_MOSTLY_Q8_0:          wtype = GGML_TYPE_Q8_0;  break;
         case GGML_FTYPE_MOSTLY_MXFP4:         wtype = GGML_TYPE_MXFP4; break;
         case GGML_FTYPE_MOSTLY_NVFP4:         wtype = GGML_TYPE_NVFP4; break;
+        case GGML_FTYPE_MOSTLY_F8_E4M3:       wtype = GGML_TYPE_F8_E4M3; break;
         case GGML_FTYPE_MOSTLY_Q2_K:          wtype = GGML_TYPE_Q2_K;  break;
         case GGML_FTYPE_MOSTLY_Q3_K:          wtype = GGML_TYPE_Q3_K;  break;
         case GGML_FTYPE_MOSTLY_Q4_K:          wtype = GGML_TYPE_Q4_K;  break;
@@ -3455,7 +3456,6 @@ static struct ggml_tensor * ggml_mul_mat_id_impl(
     GGML_ASSERT(as->ne[0] == b->ne[0]); // can_mul_mat
     GGML_ASSERT(ids->ne[0] % b->ne[1] == 0); // can broadcast
 
-
     const bool swiglu = epilogue == GGML_MUL_MAT_ID_EPILOGUE_SWIGLU;
     GGML_ASSERT(!swiglu || as->ne[1] % 2 == 0);
 
@@ -3468,9 +3468,6 @@ static struct ggml_tensor * ggml_mul_mat_id_impl(
     result->src[2] = ids;
 
     if (swiglu) {
-
-
-
 
         ggml_set_op_params_i32(result, 7, (int32_t) epilogue);
     }
@@ -3540,7 +3537,6 @@ int32_t ggml_mul_mat_id_get_n_expert_total(const struct ggml_tensor * a) {
     }
     return ggml_get_op_params_i32(a, 6);
 }
-
 
 void ggml_mul_mat_id_set_layer(struct ggml_tensor * a, int32_t layer) {
     GGML_ASSERT(a->op == GGML_OP_MUL_MAT_ID);
@@ -4934,7 +4930,6 @@ struct ggml_tensor * ggml_conv_2d(
     result = ggml_reshape_4d(ctx, result, im2col->ne[1], im2col->ne[2], im2col->ne[3], a->ne[3]); // [OC, N, OH, OW]
     result = ggml_cont(ctx, ggml_permute(ctx, result, 0, 1, 3, 2)); // [N, OC, OH, OW]
 
-
     return result;
 }
 
@@ -4973,7 +4968,6 @@ struct ggml_tensor * ggml_im2col_3d(
     GGML_ASSERT((OD > 0)  && "b too small compared to a");
     GGML_ASSERT((OH > 0)  && "b too small compared to a");
     GGML_ASSERT((OW > 0)  && "b too small compared to a");
-
 
     const int64_t ne[4] = {KW*KH*KD*IC, OW, OH, OD*N};
 
@@ -5423,7 +5417,6 @@ struct ggml_tensor * ggml_pad_ext(
     ggml_set_op_params_i32(result, 7, rp3);
     ggml_set_op_params_i32(result, 8, 0); // not circular by default
 
-
     result->op     = GGML_OP_PAD;
     result->src[0] = a;
 
@@ -5490,10 +5483,10 @@ struct ggml_tensor * ggml_roll(
         int                   shift2,
         int                   shift3) {
     GGML_ASSERT(a->nb[0] == ggml_type_size(a->type));
-    GGML_ASSERT(abs(shift0) < a->ne[0]);
-    GGML_ASSERT(abs(shift1) < a->ne[1]);
-    GGML_ASSERT(abs(shift2) < a->ne[2]);
-    GGML_ASSERT(abs(shift3) < a->ne[3]);
+    GGML_ASSERT(shift0 > -a->ne[0] && shift0 < a->ne[0]);
+    GGML_ASSERT(shift1 > -a->ne[1] && shift1 < a->ne[1]);
+    GGML_ASSERT(shift2 > -a->ne[2] && shift2 < a->ne[2]);
+    GGML_ASSERT(shift3 > -a->ne[3] && shift3 < a->ne[3]);
 
     struct ggml_tensor * result = ggml_dup_tensor(ctx, a);
 
@@ -5707,7 +5700,6 @@ struct ggml_tensor * ggml_flash_attn_ext(
 
     return result;
 }
-
 
 void ggml_flash_attn_ext_set_prec(
         struct ggml_tensor * a,
@@ -6656,8 +6648,6 @@ struct ggml_tensor * ggml_lightning_indexer(
     return result;
 }
 
-
-
 struct ggml_tensor * ggml_qsa_select(
         struct ggml_context * ctx,
         struct ggml_tensor  * q,
@@ -6685,10 +6675,10 @@ struct ggml_tensor * ggml_qsa_select(
     GGML_ASSERT( pool_rng->ne[0] == 2 && pool_rng->ne[1] == q->ne[2]);
     GGML_ASSERT(n_top_pool > 0 && n_top_pool <= pool_cells->ne[0]);
 
-    const int64_t kpool = pool_idxs->ne[0];
-    GGML_ASSERT(kpool >= 1);
+    const int64_t cells_per_entry = pool_idxs->ne[0];
+    GGML_ASSERT(cells_per_entry >= 1);
 
-    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, kpool*n_top_pool + kpool - 1, q->ne[2]);
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, cells_per_entry*n_top_pool + cells_per_entry - 1, q->ne[2]);
 
     ggml_set_op_params_f32(result, 0, head_scale);
     ggml_set_op_params_i32(result, 1, n_top_pool);
@@ -6705,8 +6695,6 @@ struct ggml_tensor * ggml_qsa_select(
 
     return result;
 }
-
-
 
 struct ggml_tensor * ggml_qsa_select_pool(
         struct ggml_context * ctx,
@@ -6735,7 +6723,6 @@ struct ggml_tensor * ggml_qsa_select_pool(
     ggml_set_op_params_i32(result, 2, sentinel);
     ggml_set_op_params_i32(result, 3, 1);
 
-
     result->op     = GGML_OP_QSA_SELECT;
     result->src[0] = q;
     result->src[1] = k;
@@ -6744,8 +6731,6 @@ struct ggml_tensor * ggml_qsa_select_pool(
 
     return result;
 }
-
-
 
 struct ggml_tensor * ggml_qsa_expand(
         struct ggml_context * ctx,
@@ -6761,12 +6746,12 @@ struct ggml_tensor * ggml_qsa_expand(
     GGML_ASSERT(tail_idxs->ne[0] == pool_idxs->ne[0] - 1);
     GGML_ASSERT(tail_idxs->ne[1] == ids_pool->ne[1]);
 
-    const int64_t kpool = pool_idxs->ne[0];
+    const int64_t cells_per_entry = pool_idxs->ne[0];
     const int64_t n_top = ids_pool->ne[0];
-    GGML_ASSERT(kpool >= 1);
+    GGML_ASSERT(cells_per_entry >= 1);
     GGML_ASSERT(n_top >= 1 && n_top <= pool_idxs->ne[1]);
 
-    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, kpool*n_top + kpool - 1, ids_pool->ne[1]);
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, cells_per_entry*n_top + cells_per_entry - 1, ids_pool->ne[1]);
 
     ggml_set_op_params_i32(result, 0, sentinel);
 
@@ -6777,8 +6762,6 @@ struct ggml_tensor * ggml_qsa_expand(
 
     return result;
 }
-
-
 
 struct ggml_tensor * ggml_qsa_attn(
         struct ggml_context * ctx,
@@ -6966,8 +6949,6 @@ struct ggml_tensor * ggml_dsv4_hc_post(
 
 ////////////////////////////////////////////////////////////////////////////////
 
-
-
 void ggml_seq_token_share(int64_t T, int64_t n, int64_t j, int64_t * t0, int64_t * nj) {
     GGML_ASSERT(T >= 0);
     GGML_ASSERT(n > 0);
@@ -6977,8 +6958,6 @@ void ggml_seq_token_share(int64_t T, int64_t n, int64_t j, int64_t * t0, int64_t
     *t0 = j * tp;
     *nj = (j < n - 1) ? tp : T - tp * (n - 1);
 }
-
-
 
 struct ggml_tensor * ggml_seq_scatter(
         struct ggml_context * ctx,
@@ -6996,7 +6975,6 @@ struct ggml_tensor * ggml_seq_scatter(
         ne[i] = a->ne[i];
     }
 
-
     ne[axis] = n;
 
     struct ggml_tensor * result = ggml_new_tensor(ctx, a->type, GGML_MAX_DIMS, ne);
@@ -7010,8 +6988,6 @@ struct ggml_tensor * ggml_seq_scatter(
 
     return result;
 }
-
-
 
 struct ggml_tensor * ggml_seq_gather(
         struct ggml_context * ctx,
@@ -8515,6 +8491,7 @@ size_t ggml_quantize_chunk(
         case GGML_TYPE_Q8_0:    result = quantize_q8_0   (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_MXFP4:   result = quantize_mxfp4  (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_NVFP4:   result = quantize_nvfp4  (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
+        case GGML_TYPE_F8_E4M3: result = quantize_f8_e4m3(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_Q2_K:    result = quantize_q2_K   (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_Q3_K:    result = quantize_q3_K   (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_Q4_K:    result = quantize_q4_K   (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
@@ -8557,8 +8534,6 @@ size_t ggml_quantize_chunk(
 
     return result;
 }
-
-////////////////////////////////////////////////////////////////////////////////
 
 void ggml_log_get(ggml_log_callback * log_callback, void ** user_data) {
     *log_callback = g_logger_state.log_callback;

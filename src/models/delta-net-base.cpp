@@ -397,6 +397,8 @@ std::pair<ggml_tensor *, ggml_tensor *> llm_build_delta_net_base::build_delta_ne
 
     // K=1: output carries the final state only. state s is 4D [S_v, S_v, H_v, n_seqs].
     ggml_tensor * result = ggml_gated_delta_net(ctx0, q, k, v, g, b, s, /*K=*/1);
+
+    result->op_params[1] = arch == LLM_ARCH_QWEN4EXP;
     if (n_tokens == 1) {
         res->add_fused_node({LLM_FUSED_OP_GDN_AR, result, il});
     } else {
@@ -540,6 +542,32 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
     const int64_t n_seqs       = s->ne[3];
     const int64_t n_seq_tokens = q->ne[2];
 
+    if (auto * log = mctx_cur->get_log_l(il)) {
+        GGML_ASSERT(n_seqs == 1);
+        const int64_t D = S_v * S_v * H_v;
+        const size_t row_bytes = ssm_states_all->nb[1];
+        const bool record = n_seq_tokens >= 2 && n_seq_tokens <= 16;
+        auto * out = ggml_gated_delta_net(ctx0, q, k, v, g, b, s, 1);
+        out->op_params[1] = arch == LLM_ARCH_QWEN4EXP;
+
+        out->op_params[2] = cparams.n_rs_seq + 1;
+        res->add_fused_node({n_seq_tokens > 1 ? LLM_FUSED_OP_GDN_CH : LLM_FUSED_OP_GDN_AR, out, il});
+        if (record) {
+            out->src[6] = log;
+        }
+        auto * output = ggml_view_4d(ctx0, out, S_v, H_v, n_seq_tokens, n_seqs,
+                out->nb[0] * S_v, out->nb[0] * S_v * H_v,
+                out->nb[0] * S_v * H_v * n_seq_tokens, 0);
+        cb(output, "attn_output", il);
+
+        auto * last = ggml_view_3d(ctx0, out, D, 1, 1,
+                D * out->nb[0], D * out->nb[0], out->nb[0] * S_v * H_v * n_seq_tokens);
+        auto * work = ggml_view_3d(ctx0, ssm_states_all, D, 1, 1,
+                row_bytes, mem_size * row_bytes, kv_head * row_bytes);
+        ggml_build_forward_expand(gf, ggml_cpy(ctx0, last, work));
+        return output;
+    }
+
     const bool keep = cparams.n_rs_seq > 0;
 
     if (!keep) {
@@ -562,6 +590,8 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
 
     // state s is 4D [S_v, S_v, H_v, n_seqs]; K snapshot slots are written into the output.
     ggml_tensor * gdn_out = ggml_gated_delta_net(ctx0, q, k, v, g, b, s, K);
+
+    gdn_out->op_params[1] = arch == LLM_ARCH_QWEN4EXP;
     if (n_seq_tokens > 1) {
         res->add_fused_node({LLM_FUSED_OP_GDN_CH, gdn_out, il});
     } else {

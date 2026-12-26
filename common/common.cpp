@@ -6,6 +6,7 @@
 #include "common.h"
 
 #include "../src/llama-ext.h"
+#include "../src/llama-ext.h"
 
 #include "fit.h"
 #include "log.h"
@@ -286,7 +287,6 @@ bool set_process_priority(enum ggml_sched_priority prio) {
 //
 // CLI argument parsing
 //
-
 
 void postprocess_cpu_params(common_cpu_params & cpuparams, const common_cpu_params * role_model) {
     int32_t n_set = 0;
@@ -873,7 +873,6 @@ bool fs_validate_filename(const std::string & filename, bool allow_subdirs) {
 
 #include <iostream>
 
-
 #ifdef _WIN32
 std::wstring utf8_to_wstring(const std::string & str) {
     if (str.empty()) {
@@ -1153,6 +1152,7 @@ struct common_init_result::impl {
 
     common_threadpools threadpools;
 
+    std::unique_ptr<llama_current_index> full_index;
     llama_model_ptr   model;
     llama_context_ptr context;
 
@@ -1236,9 +1236,541 @@ common_gguf_info common_get_gguf_info(const std::string & fname) {
     return info;
 }
 
+using common_device_ranges = std::vector<std::vector<ggml_backend_dev_t>>;
+
+struct common_device_table {
+    std::vector<ggml_backend_dev_t> & ordered;
+    const std::vector<unsigned> & extents;
+    llama_split_mode wire_mode;
+    int32_t width[2];
+};
+
+static common_device_table common_device_table_for(common_params & p) {
+    return {p.devices, p.base_item, llama_encode_device_mode(p.split_mode, p.base_item.size()),
+            {p.group_width[0], p.group_width[1]}};
+}
+
+static llama_model_params common_project_model(common_params & params, const common_device_table & table);
+
+static bool common_read_model_bounds(const common_params & params, int32_t & block_count) {
+    if (!params.fit_params || params.n_parallel != 1 || params.embedding ||
+            (params.pooling_type != LLAMA_POOLING_TYPE_UNSPECIFIED && params.pooling_type != LLAMA_POOLING_TYPE_NONE) ||
+            !params.lora_adapters.empty() || !params.control_vectors.empty() ||
+            params.n_gpu_layers == 0 || params.speculative.draft.mtp_host || params.expert_disk_gib > 0.0f) {
+        return false;
+    }
+
+    if (params.base_item.size() != 2) {
+        return false;
+    }
+    for (size_t i = 0; i < llama_max_devices(); ++i) {
+        if (params.tensor_split[i] > 0.0f) {
+            return false;
+        }
+    }
+
+    const bool has_draft = params.speculative.has_dft();
+    const bool spec_mtp  = std::find(params.speculative.types.begin(), params.speculative.types.end(),
+            COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
+    const bool spec_dflash = std::find(params.speculative.types.begin(), params.speculative.types.end(),
+            COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) != params.speculative.types.end();
+    if ((has_draft && !spec_mtp) || spec_dflash) {
+        return false;
+    }
+
+    {
+        struct gguf_init_params gp = {   true,   nullptr };
+        gguf_context_ptr gctx(gguf_init_from_file(params.model.path.c_str(), gp));
+        if (!gctx) {
+            return false;
+        }
+        const int64_t arch_id = gguf_find_key(gctx.get(), "general.architecture");
+        if (arch_id < 0 || gguf_get_kv_type(gctx.get(), arch_id) != GGUF_TYPE_STRING) {
+            return false;
+        }
+        const std::string arch = gguf_get_val_str(gctx.get(), arch_id);
+        if (arch != "qwen4exp") {
+            return false;
+        }
+        const int64_t exp_id = gguf_find_key(gctx.get(), (arch + ".expert_count").c_str());
+        if (exp_id < 0 || gguf_get_kv_type(gctx.get(), exp_id) != GGUF_TYPE_UINT32 ||
+                gguf_get_val_u32(gctx.get(), exp_id) == 0) {
+            return false;
+        }
+        const int64_t blk_id = gguf_find_key(gctx.get(), (arch + ".block_count").c_str());
+        if (blk_id < 0 || gguf_get_kv_type(gctx.get(), blk_id) != GGUF_TYPE_UINT32) {
+            return false;
+        }
+        block_count = (int32_t) gguf_get_val_u32(gctx.get(), blk_id);
+        if (block_count < 2) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+static common_device_ranges common_device_ranges_for(const std::vector<ggml_backend_dev_t> & ordered,
+        const std::vector<unsigned> & extents) {
+    std::vector<ggml_backend_dev_t> physical;
+    if (!ordered.empty()) {
+        for (ggml_backend_dev_t dev : ordered) {
+            if (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU && !ggml_backend_dev_is_meta(dev)) {
+                physical.push_back(dev);
+            }
+        }
+    } else {
+        for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+            ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+            if (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU && !ggml_backend_dev_is_meta(dev)) {
+                physical.push_back(dev);
+            }
+        }
+    }
+    common_device_ranges ranges;
+    if (extents.size() != 2 || physical.size() < 4) return {};
+    int first = 0, second = 0;
+
+    if (int(extents[0]) > 0 || int(extents[1]) > 0) {
+        if (int(extents[0]) < 2 || int(extents[1]) < 2 ||
+                size_t(int(extents[0]) + int(extents[1])) != physical.size()) {
+            return {};
+        }
+        first  = int(extents[0]);
+        second = int(extents[1]);
+    } else {
+        size_t best_cut = 0;
+        long best_cross = -1;
+        size_t best_imbalance = 0;
+        for (size_t cut = 2; cut + 2 <= physical.size(); ++cut) {
+            long cross = 0;
+            for (size_t i = 0; i < cut; ++i) {
+                for (size_t j = cut; j < physical.size(); ++j) {
+                    if (ggml_backend_dev_direct_link(physical[i], physical[j])) {
+                        ++cross;
+                    }
+                }
+            }
+            const size_t other = physical.size() - cut;
+            const size_t imbalance = cut > other ? cut - other : other - cut;
+            if (best_cross < 0 || cross < best_cross || (cross == best_cross && imbalance < best_imbalance)) {
+                best_cross = cross;
+                best_cut = cut;
+                best_imbalance = imbalance;
+            }
+        }
+        if (best_cut == 0 || best_cross != 0) {
+            return {};
+        }
+        auto has_intra_link = [&](size_t lo, size_t hi) {
+            for (size_t i = lo; i < hi; ++i) {
+                for (size_t j = i + 1; j < hi; ++j) {
+                    if (ggml_backend_dev_direct_link(physical[i], physical[j])) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        };
+        if (!has_intra_link(0, best_cut) || !has_intra_link(best_cut, physical.size())) {
+            return {};
+        }
+        first  = (int) best_cut;
+        second = (int) (physical.size() - best_cut);
+    }
+
+    ranges.emplace_back(physical.begin(), physical.begin() + first);
+    ranges.emplace_back(physical.begin() + first, physical.begin() + first + second);
+    return ranges;
+}
+
+static common_device_ranges common_device_ranges_for(const common_device_table & table) {
+    return common_device_ranges_for(table.ordered, table.extents);
+}
+
+static bool common_unpack_rows(const common_device_ranges & ranges, std::vector<ggml_backend_dev_t> & physical,
+        int & first, int & second) {
+    if (ranges.size() != 2 || ranges.front().size() < 2 || ranges.back().size() < 2) return false;
+    physical = ranges.front();
+    physical.insert(physical.end(), ranges.back().begin(), ranges.back().end());
+    first = int(ranges.front().size());
+    second = int(ranges.back().size());
+    return true;
+}
+
+bool local_field(const common_params & params, std::vector<ggml_backend_dev_t> & physical,
+                               int & first, int & second, int32_t & block_count) {
+    if (!common_read_model_bounds(params, block_count)) return false;
+    return common_unpack_rows(common_device_ranges_for(params.devices, params.base_item), physical, first, second);
+}
+
+static std::unique_ptr<llama_current_index> ready_group(common_params & params, const common_device_ranges & ranges, int32_t block_count) {
+    std::vector<ggml_backend_dev_t> physical;
+    int first = 0, second = 0;
+    if (!common_unpack_rows(ranges, physical, first, second)) {
+        return nullptr;
+    }
+    const bool spec_mtp = std::find(params.speculative.types.begin(), params.speculative.types.end(),
+            COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
+
+    const bool has_draft = params.speculative.has_dft();
+    const int32_t saved_batch     = params.n_batch;
+    const int32_t saved_ubatch    = params.n_ubatch;
+    const auto    saved_split     = params.split_mode;
+    const int32_t saved_domain[2] = { params.group_width[0], params.group_width[1] };
+    auto restore_params = [&]() {
+        params.n_batch         = saved_batch;
+        params.n_ubatch        = saved_ubatch;
+        params.split_mode      = saved_split;
+        params.group_width[0] = saved_domain[0];
+        params.group_width[1] = saved_domain[1];
+    };
+
+    if (!params.ubatch_size_explicit) {
+        int32_t target_ub = 4096;
+        if (params.n_ctx > 0 && params.n_ctx < target_ub) {
+            target_ub = params.n_ctx;
+        }
+        if (params.batch_size_explicit) {
+            params.n_ubatch = std::min(params.n_batch, target_ub);
+        } else {
+            params.n_ubatch = target_ub;
+            params.n_batch  = target_ub;
+        }
+    } else if (!params.batch_size_explicit && params.n_batch < params.n_ubatch) {
+        params.n_batch = params.n_ubatch;
+    }
+    params.split_mode      = LLAMA_SPLIT_MODE_TENSOR;
+    params.group_width[0] = first;
+    params.group_width[1] = second;
+
+    std::vector<ggml_backend_dev_t> dev_list = physical;
+    dev_list.push_back(nullptr);
+    std::vector<size_t> rank_rows(physical.size(), 0);
+    for (size_t i = size_t(first); i < physical.size(); ++i) {
+        rank_rows[i] = 1;
+    }
+
+    auto first_field = common_model_params_to_llama(params);
+    first_field.devices         = dev_list.data();
+    first_field.group_width[0] = first;
+    first_field.group_width[1] = second;
+    first_field.load_mode       = LLAMA_LOAD_MODE_NONE;
+
+    auto mixed_view = common_model_params_to_llama(params);
+    mixed_view.devices         = dev_list.data();
+    mixed_view.split_mode      = LLAMA_SPLIT_MODE_LAYER;
+    mixed_view.group_width[0] = 0;
+    mixed_view.group_width[1] = 0;
+    mixed_view.load_mode       = LLAMA_LOAD_MODE_NONE;
+
+    auto current_page = common_context_params_to_llama(params);
+
+    common_params params_dft = common_base_params_to_speculative(params);
+    auto mparams_dft = common_model_params_to_llama(params_dft);
+    auto cparams_dft = common_context_params_to_llama(params_dft);
+    mparams_dft.no_expert_store = true;
+    if (spec_mtp) {
+        cparams_dft.ctx_type        = LLAMA_CONTEXT_TYPE_MTP;
+        cparams_dft.mtp_auto_ubatch = params.speculative.draft.n_ubatch == 0;
+    }
+    cparams_dft.n_rs_seq = 0;
+
+    const uint32_t h_sink_rows = spec_mtp
+        ? (uint32_t) params.n_batch + (uint32_t) (params.n_parallel * (params.speculative.draft.n_max + 2)) : 0;
+
+    const common_fit_extra_model extra = {
+        /*.path_model   =*/ params_dft.model.path.c_str(),
+        /*.mparams      =*/ &mparams_dft,
+        /*.cparams      =*/ &cparams_dft,
+        /*.shares_model =*/ !has_draft,
+          false,
+          h_sink_rows,
+          false,
+    };
+
+    std::vector<size_t> fit_margins = params.fit_params_target;
+    if (!params.fit_params_target_set) {
+        for (size_t & m : fit_margins) {
+            m -= std::min(m, COMMON_FIT_TARGET_DEFAULT);
+        }
+    }
+
+    std::vector<float> open_group(llama_max_devices(), 0.0f);
+    std::vector<float> other_section(llama_max_devices(), 0.0f);
+    std::vector<llama_model_tensor_buft_override> fixed_row(llama_max_tensor_buft_overrides());
+    std::vector<llama_model_tensor_buft_override> first_frame(llama_max_tensor_buft_overrides());
+
+    std::vector<common_fit_rank_snapshot> fixed_entry, open_block;
+    struct fit_state_guard {
+        ~fit_state_guard() {
+            common_fit_rank_snapshot_sink(nullptr);
+            common_fit_set_local_scope(false);
+            ggml_expert_store_set_hot_limit(-1, -1, 0);
+        }
+    } guard;
+
+    std::vector<size_t> live_free(physical.size(), 0);
+    std::vector<size_t> live_total(physical.size(), 0);
+    for (size_t i = 0; i < physical.size(); ++i) {
+        size_t free_b = 0, total_b = 0;
+        ggml_backend_dev_memory(physical[i], &free_b, &total_b);
+        if (!free_b || !total_b) {
+            restore_params();
+            return nullptr;
+        }
+        live_free[i]  = free_b;
+        live_total[i] = total_b;
+    }
+
+    const ggml_log_level fit_log_lvl = params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR;
+
+
+
+    std::vector<size_t> caps(physical.size(), 0);
+    int hot[2] = { -1, -1 };
+    int32_t local_part = 0;
+    bool plan_ok = false;
+
+    //
+
+    std::string plan_fail_reason;
+
+    bool projector_unplaceable = false;
+
+    auto plan_fail = [&](const std::string & why) {
+        if (plan_fail_reason.empty()) {
+            plan_fail_reason = why;
+        }
+        return false;
+    };
+
+    auto saved_record = [&](int32_t forced_cut) -> bool {
+        plan_fail_reason.clear();
+        projector_unplaceable = false;
+        first_field = common_model_params_to_llama(params);
+        first_field.devices         = dev_list.data();
+        first_field.group_width[0] = first;
+        first_field.group_width[1] = second;
+        first_field.load_mode       = LLAMA_LOAD_MODE_NONE;
+        if (forced_cut > 0) {
+            first_field.local_part = forced_cut;
+        }
+
+        mixed_view = common_model_params_to_llama(params);
+        mixed_view.devices         = dev_list.data();
+        mixed_view.split_mode      = LLAMA_SPLIT_MODE_LAYER;
+        mixed_view.group_width[0] = 0;
+        mixed_view.group_width[1] = 0;
+        mixed_view.load_mode       = LLAMA_LOAD_MODE_NONE;
+
+        current_page = common_context_params_to_llama(params);
+
+        std::fill(open_group.begin(), open_group.end(), 0.0f);
+        std::fill(other_section.begin(), other_section.end(), 0.0f);
+        std::fill(fixed_row.begin(), fixed_row.end(), llama_model_tensor_buft_override{});
+        std::fill(first_frame.begin(), first_frame.end(), llama_model_tensor_buft_override{});
+        if (!params.tensor_buft_overrides.empty()) {
+            const size_t n_copy = std::min(params.tensor_buft_overrides.size(), fixed_row.size());
+            std::copy_n(params.tensor_buft_overrides.data(), n_copy, fixed_row.data());
+            std::copy_n(params.tensor_buft_overrides.data(), n_copy, first_frame.data());
+        }
+        fixed_entry.clear();
+        open_block.clear();
+
+        common_fit_set_local_scope(true);
+        common_fit_rank_snapshot_sink(&fixed_entry);
+        if (common_fit_params(params.model.path.c_str(), &first_field, &current_page,
+                open_group.data(), fixed_row.data(), fit_margins.data(), params.fit_params_target_set,
+                params.fit_params_min_ctx, params.cache_ram_mib,
+                has_draft || spec_mtp ? &extra : nullptr, fit_log_lvl) != COMMON_PARAMS_FIT_STATUS_SUCCESS) {
+            common_fit_rank_snapshot_sink(nullptr);
+            common_fit_set_local_scope(false);
+            return plan_fail("the fit of the grouped device layout failed");
+        }
+
+        const int32_t cur_cut = first_field.local_part > 0 ? first_field.local_part : (block_count * first) / (first + second);
+        if (cur_cut <= 0 || cur_cut >= block_count) {
+            common_fit_rank_snapshot_sink(nullptr);
+            common_fit_set_local_scope(false);
+            return plan_fail("the grouped device layout produced no usable layer split");
+        }
+        first_field.local_part = cur_cut;
+        for (int i = 0; i < first; ++i) {
+            other_section[(size_t) i] = (float) cur_cut / (float) first;
+        }
+        for (int i = 0; i < second; ++i) {
+            other_section[(size_t) (first + i)] = (float) (block_count - cur_cut) / (float) second;
+        }
+        mixed_view.tensor_split = other_section.data();
+        auto full_mark = current_page;
+
+        common_fit_rank_snapshot_sink(&open_block);
+        if (common_fit_params(params.model.path.c_str(), &mixed_view, &full_mark,
+                other_section.data(), first_frame.data(), fit_margins.data(), params.fit_params_target_set,
+                params.fit_params_min_ctx, params.cache_ram_mib, nullptr, fit_log_lvl) != COMMON_PARAMS_FIT_STATUS_SUCCESS) {
+            common_fit_rank_snapshot_sink(nullptr);
+            common_fit_set_local_scope(false);
+            return plan_fail("the fit of the layer-split layout failed");
+        }
+        common_fit_rank_snapshot_sink(nullptr);
+        common_fit_set_local_scope(false);
+
+        //
+
+        //
+
+        if (first_field.ple_host_read || mixed_view.ple_host_read) {
+            return plan_fail("the n-gram table does not fit into the host memory budget of the machine");
+        }
+
+        for (size_t i = 0; i < physical.size(); ++i) {
+            size_t free_b = 0, total_b = 0;
+            ggml_backend_dev_memory(physical[i], &free_b, &total_b);
+            if (!free_b || !total_b) {
+                return plan_fail("the free memory of a device could not be read");
+            }
+            const auto record_it = params.inner_entry.find(physical[i]);
+            const size_t short_point = record_it == params.inner_entry.end() ? 0 : record_it->second;
+            if (short_point >= free_b) {
+                COM_ERR("%s: not enough memory on %s\n", __func__, ggml_backend_dev_name(physical[i]));
+                projector_unplaceable = true;
+                return plan_fail("the projector reservation does not fit into the free memory of a device");
+            }
+            live_free[i]  = free_b - short_point;
+            live_total[i] = total_b;
+        }
+
+        std::vector<size_t> trial_caps(physical.size(), 0);
+        int trial_hot[2] = { -1, -1 };
+
+        if (!common_interval_check(physical, fixed_entry, open_block, live_free, live_total, cur_cut, block_count,
+                first, second, h_sink_rows, forced_cut, params.model.path, trial_caps, trial_hot, plan_fail_reason)) return false;
+        caps.swap(trial_caps);
+        hot[0] = trial_hot[0];
+        hot[1] = trial_hot[1];
+        local_part = cur_cut;
+        return true;
+    };
+
+    const int32_t user_cut = first_field.local_part;
+    int32_t prop_cut = 0;
+    if (user_cut <= 0 && block_count >= first + second) {
+        const int32_t cand_cut = (block_count * first) / (first + second);
+        if (cand_cut > 0 && cand_cut < block_count &&
+                (cand_cut % first) == 0 && ((block_count - cand_cut) % second) == 0) {
+            prop_cut = cand_cut;
+        }
+    }
+    if (prop_cut > 0) {
+        plan_ok = saved_record(prop_cut);
+    }
+    if (!plan_ok) {
+        plan_ok = saved_record(user_cut > 0 ? user_cut : 0);
+    }
+
+    //
+
+    //
+
+    if (!plan_ok) {
+        restore_params();
+        const std::string reason = plan_fail_reason.empty() ? "no placement fits the devices" : plan_fail_reason;
+        if (projector_unplaceable) {
+            throw std::runtime_error("the runtime layout could not be planned: " + reason);
+        }
+        if (!params.mmproj.path.empty()) {
+            LOG_ERR("%s: the requested layout was not built: %s; the server continues with the fallback layout\n", __func__, reason.c_str());
+        } 
+        return nullptr;
+    }
+
+    auto session = std::make_unique<llama_current_index>();
+    if (!session->init(params.model.path.c_str(), mixed_view, first_field, current_page,
+            physical, rank_rows, caps, size_t(4) << 30, h_sink_rows)) {
+        restore_params();
+        if (!params.mmproj.path.empty()) {
+            LOG_ERR("the requested layout was not initialized: the session declined the placement;\n");
+        }
+        return nullptr;
+    }
+
+    return session;
+}
+
 common_init_result::common_init_result(common_params & params, bool model_only) :
     pimpl(new impl{}) {
-    auto mparams = common_model_params_to_llama(params);
+
+    {
+        const bool spec_mtp_tgt = std::find(params.speculative.types.begin(), params.speculative.types.end(),
+                COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
+        if (spec_mtp_tgt && params.cpu_mtp) {
+            params.speculative.draft.mtp_host = true;
+            const int32_t window = params.cpu_mtp_context > 0 ? params.cpu_mtp_context : 2048;
+            if (params.speculative.draft.window > window) {
+                params.speculative.draft.window = window;
+            }
+            COM_INF("%s: native MTP block -> host memory (CPU compute), draft window %d\n", __func__,
+                    params.speculative.draft.window);
+        }
+    }
+
+    const auto devices = common_device_table_for(params);
+    if (!model_only) {
+        int32_t count = 0;
+        const auto physical_rows = common_read_model_bounds(params, count) ? common_device_ranges_for(devices) : common_device_ranges{};
+        auto session = ready_group(params, physical_rows, count);
+        if (session) {
+            llama_context * lctx = session->active_context();
+            llama_model   * model = const_cast<llama_model *>(llama_get_model(lctx));
+            pimpl->full_index = std::move(session);
+
+            common_fit_log_memory_stage(model, "model_loaded");
+
+            const llama_vocab * vocab = llama_model_get_vocab(model);
+            common_init_sampler_from_model(model, params.sampling);
+            if (params.sampling.ignore_eos && llama_vocab_eos(vocab) == LLAMA_TOKEN_NULL) {
+                COM_WRN("%s", "vocab does not have an EOS token, ignoring --ignore-eos\n");
+                params.sampling.ignore_eos = false;
+            }
+            for (llama_token i = 0; i < llama_vocab_n_tokens(vocab); i++) {
+                if (llama_vocab_is_eog(vocab, i)) {
+                    COM_TRC("added %s logit bias = %f\n", common_token_to_piece(vocab, i).c_str(), -INFINITY);
+                    params.sampling.logit_bias_eog.push_back({i, -INFINITY});
+                }
+            }
+            if (params.sampling.ignore_eos) {
+                params.sampling.logit_bias.insert(
+                        params.sampling.logit_bias.end(),
+                        params.sampling.logit_bias_eog.begin(), params.sampling.logit_bias_eog.end());
+            }
+
+            const uint32_t n_seq = llama_n_seq_max(lctx);
+            pimpl->samplers.resize(n_seq);
+            pimpl->samplers_seq_config.resize(n_seq);
+            for (int i = 0; i < (int) n_seq; ++i) {
+                pimpl->samplers[i].reset(common_sampler_init(model, params.sampling));
+                pimpl->samplers_seq_config[i] = { i, common_sampler_get(pimpl->samplers[i].get()) };
+                if (params.sampling.backend_sampling) {
+                    llama_set_sampler(lctx, i, pimpl->samplers_seq_config[i].sampler);
+                    if (auto * alt = pimpl->full_index->current_sample(1)) {
+                        llama_set_sampler(alt, i, pimpl->samplers_seq_config[i].sampler);
+                    }
+                }
+            }
+
+            common_fit_log_memory_stage(model, "sched_reserve");
+            common_fit_log_host_resident_pools(model);
+            set_process_priority(params.cpuparams.priority);
+            pimpl->threadpools.init(lctx, params);
+            if (auto * alt = pimpl->full_index->current_sample(1)) {
+                pimpl->threadpools.attach(alt);
+            }
+            return;
+        }
+    }
+
+    auto mparams = common_project_model(params, devices);
     auto cparams = common_context_params_to_llama(params);
 
     if (params.fit_params) {
@@ -1260,25 +1792,26 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
         mparams_dft.no_expert_store = true;
         if (spec_mtp) {
             cparams_dft.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
+            cparams_dft.mtp_auto_ubatch = params.speculative.draft.n_ubatch == 0;
         }
         cparams_dft.n_rs_seq = 0;
+        if (params_dft.speculative.draft.mtp_host) {
 
-
-
+            cparams_dft.offload_kqv = false;
+        }
 
         const uint32_t h_sink_rows = spec_mtp
             ? (uint32_t) params.n_batch + (uint32_t) (params.n_parallel * (params.speculative.draft.n_max + 2)) : 0;
 
         const common_fit_extra_model extra = {
-            /*.path_model   =*/ params_dft.model.path.c_str(),
-            /*.mparams      =*/ &mparams_dft,
-            /*.cparams      =*/ &cparams_dft,
-            /*.shares_model =*/ !has_draft, // an MTP context runs on the weights of the main model
+              params_dft.model.path.c_str(),
+              &mparams_dft,
+              &cparams_dft,
+              !has_draft, // an MTP context runs on the weights of the main model
             spec_dflash,
             h_sink_rows,
+            params_dft.speculative.draft.mtp_host,
         };
-
-
 
         std::vector<size_t> fit_margins = params.fit_params_target;
         if (!params.fit_params_target_set) {
@@ -1297,8 +1830,6 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
                 has_draft || spec_mtp ? &extra : nullptr,
                 params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR)
                 == COMMON_PARAMS_FIT_STATUS_ERROR) {
-
-
 
             return;
         }
@@ -1407,8 +1938,6 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
 
     common_fit_log_memory_stage(model, "sched_reserve");
 
-
-
     common_fit_log_host_resident_pools(model);
 
     pimpl->context.reset(lctx);
@@ -1419,11 +1948,22 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
 }
 
 llama_model * common_init_result::model() {
+    if (pimpl->full_index) {
+        auto * ctx = pimpl->full_index->active_context();
+        return ctx ? const_cast<llama_model *>(llama_get_model(ctx)) : nullptr;
+    }
     return pimpl->model.get();
 }
 
 llama_context * common_init_result::context() {
+    if (pimpl->full_index) {
+        return pimpl->full_index->active_context();
+    }
     return pimpl->context.get();
+}
+
+llama_current_index * common_init_result::local_point() {
+    return pimpl->full_index.get();
 }
 
 common_sampler * common_init_result::sampler(llama_seq_id seq_id) {
@@ -1708,15 +2248,21 @@ void common_set_adapter_lora(struct llama_context * ctx, std::vector<common_adap
 }
 
 struct llama_model_params common_model_params_to_llama(common_params & params) {
+    return common_project_model(params, common_device_table_for(params));
+}
+
+static llama_model_params common_project_model(common_params & params, const common_device_table & table) {
     auto mparams = llama_model_default_params();
 
-    if (!params.devices.empty()) {
-        mparams.devices = params.devices.data();
+    if (!table.ordered.empty()) {
+        mparams.devices = table.ordered.data();
     }
 
     mparams.n_gpu_layers    = params.n_gpu_layers;
     mparams.main_gpu        = params.main_gpu;
-    mparams.split_mode      = params.split_mode;
+    mparams.split_mode      = table.wire_mode;
+    mparams.group_width[0] = table.width[0];
+    mparams.group_width[1] = table.width[1];
     mparams.load_mode       = params.load_mode;
     mparams.lazy_mode = params.lazy_mode;
     mparams.tensor_split    = params.tensor_split;
@@ -1742,6 +2288,7 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     mparams.progress_callback_user_data = params.load_progress_callback_user_data;
     mparams.no_alloc                    = params.no_alloc;
     mparams.load_mtp                    = params.load_mtp || std::find(params.speculative.types.begin(), params.speculative.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
+    mparams.mtp_host                    = params.cpu_mtp && params.speculative.draft.mtp_host;
 
     return mparams;
 }
@@ -1752,6 +2299,12 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.n_ctx             = params.n_ctx;
     cparams.n_seq_max         = params.n_parallel;
     cparams.n_rs_seq          = params.speculative.need_n_rs_seq();
+
+    if (!params.speculative.has_dft() && std::find(params.speculative.types.begin(), params.speculative.types.end(),
+            COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end()) {
+
+        cparams.n_mtp_qsa_rollback = uint32_t(std::max(0, params.speculative.mtp_verify_max(params.speculative.draft.n_max))) + 1;
+    }
     cparams.n_outputs_max     = std::max(params.n_outputs_max, 0);
     cparams.n_outputs_max_per_seq = std::max(params.n_outputs_max_per_seq, 0);
     cparams.n_batch           = params.n_batch;
@@ -1861,9 +2414,14 @@ void common_threadpools::init(llama_context * ctx, const common_params & params)
     llama_attach_threadpool(ctx, threadpool, threadpool_batch);
 }
 
+void common_threadpools::attach(llama_context * ctx) const {
+    if (ctx && threadpool) {
+        llama_attach_threadpool(ctx, threadpool, threadpool_batch);
+    }
+}
+
 //
 // Vocab utils
-//
 
 std::vector<llama_token> common_tokenize(
   const struct llama_context * ctx,
@@ -1941,9 +2499,7 @@ std::string common_detokenize(const struct llama_vocab * vocab, const std::vecto
     return text;
 }
 
-//
 // Embedding utils
-//
 
 void common_embd_normalize(const float * inp, float * out, int n, int embd_norm) {
     double sum = 0.0;
@@ -2003,9 +2559,7 @@ float common_embd_similarity_cos(const float * embd1, const float * embd2, int n
     return sum / (sqrt(sum1) * sqrt(sum2));
 }
 
-//
 // Control vector utils
-//
 
 static common_control_vector_data common_control_vector_load_one(const common_control_vector_load_info & load_info) {
     common_control_vector_data result = { -1, {} };

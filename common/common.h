@@ -341,6 +341,8 @@ struct common_params_speculative_draft {
 
     int32_t n_ubatch = 0;
 
+    bool mtp_host = false;  
+
     common_params_model mparams;
 
     llama_context * ctx_tgt = nullptr;
@@ -380,6 +382,15 @@ struct common_params_speculative_ngram_cache {
 struct common_params_speculative {
     std::vector<enum common_speculative_type> types = { COMMON_SPECULATIVE_TYPE_NONE };
 
+    static constexpr int32_t lookup_chain_max = 15;
+    int32_t lookup_chain = 4;
+    int32_t lookup_chain_min_match = 12;
+
+    int32_t mtp_verify_max(int32_t mtp_max) const {
+        return lookup_chain > 0 && !has_synth() && mtp_max > 0 && mtp_max <= 6
+            ? std::max(mtp_max, lookup_chain) : mtp_max;
+    }
+
     double synth_len = -1.0;
     std::vector<double> synth_rates;
 
@@ -409,6 +420,9 @@ struct common_params_speculative {
             return t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP || t == COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3 || t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH || t == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK;
         });
 
+        if (lookup_chain > 0 && std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != types.end()) {
+            return mtp_verify_max(draft.n_max);
+        }
         return needs_rs_seq ? draft.n_max : 0u;
     }
 };
@@ -439,7 +453,6 @@ enum common_reasoning_format {
     // see: https://github.com/ggml-org/llama.cpp/pull/15408
 };
 
-
 struct lr_opt {
     float    lr0          = 1e-5; // learning rate at first epoch
     float    lr_min       = -1;
@@ -459,10 +472,14 @@ struct lr_opt {
 struct ggml_opt_optimizer_params common_opt_lr_pars(void * userdata);
 
 struct common_params {
+    llama_model_read_session * draft_read_session = nullptr;
     int32_t n_predict             =    -1; // max. number of new tokens to predict, -1 == no limit
     int32_t n_ctx                 =     0; // context size, 0 == context the model was trained with
     int32_t n_batch               =  2048; // logical batch size for prompt processing (must be >=32 to use BLAS)
     int32_t n_ubatch              =   512; // physical batch size for prompt processing (must be >=32 to use BLAS)
+    bool batch_size_explicit = false;
+    bool ubatch_size_explicit = false;
+    std::vector<unsigned> base_item = {0, 0};
     int32_t n_keep                =     0; // number of tokens to keep from initial prompt
     int32_t n_chunks              =    -1; // max number of chunks to process (-1 = unlimited)
     int32_t n_parallel            =     1; // number of parallel sequences to decode
@@ -491,14 +508,12 @@ struct common_params {
     bool    fit_mmproj         = true;
     int32_t fit_params_min_ctx = 4096;  // minimum context size to set when trying to reduce memory use
 
-    // margin per device in bytes for fitting parameters to free memory. Without -fitt the value
-    // is the default (COMMON_FIT_TARGET_DEFAULT) plus what other loads reserve on the device (the
-    // multimodal projector); each fit mode then applies its own default instead of the 1024 MiB
-    // (the expert parallel fit budgets the runtime growth itself, see common_fit_params)
     std::vector<size_t> fit_params_target = std::vector<size_t>(llama_max_devices(), COMMON_FIT_TARGET_DEFAULT);
     bool fit_params_target_set = false;
+    std::map<ggml_backend_dev_t, size_t> inner_entry;  
 
     enum llama_split_mode split_mode = LLAMA_SPLIT_MODE_LAYER; // how to split the model across GPUs
+    int32_t group_width[2] = {0, 0};
     enum llama_load_mode  load_mode  = LLAMA_LOAD_MODE_AUTO; // how to load the model
 
     enum llama_lazy_mode lazy_mode = LLAMA_LAZY_MODE_AUTO; // on-demand reading of tensors marked by the arch
@@ -519,6 +534,9 @@ struct common_params {
     struct common_params_sampling    sampling;
     struct common_params_speculative speculative;
     struct common_params_diffusion   diffusion;
+
+    bool    cpu_mtp         = false;  
+    int32_t cpu_mtp_context = 0;      
 
     struct common_params_model model;
 
@@ -545,6 +563,11 @@ struct common_params {
     std::vector<llama_model_tensor_buft_override> tensor_buft_overrides;
 
     std::string expert_profile      = "";
+
+    float   expert_host_gib        = -1.0f;
+    float   expert_disk_gib        = -1.0f;
+    std::string expert_disk_dir   = "";
+
     std::string dump_expert_routing = "";
     std::string dump_routing_trace  = "";
     int dump_routing_trace_size     = 4;
@@ -658,7 +681,7 @@ struct common_params {
     int32_t kv_unified_per_slot  = 0;     // max context per parallel slot; 0 = unset
     int32_t checkpoint_min_step  = 8192;  // minimum spacing between context checkpoints
     int32_t cache_ram_mib        = 8192;  // -1 = no limit, 0 - disable, 1 = 1 MiB, etc.
-    bool    cache_ram_explicit   = false; // set by --cache-ram, decision models disable the cache otherwise
+    bool    cache_ram_explicit   = false;  
 
     std::string public_path   = "";                                                                         // NOLINT
     std::string api_prefix    = "";                                                                         // NOLINT
@@ -1002,12 +1025,15 @@ struct common_gguf_info {
 common_gguf_info common_get_gguf_info(const std::string & fname);
 
 // note: defines the model, context, samplers, ets. lifetimes
+class llama_current_index;
+
 struct common_init_result {
     common_init_result(common_params & params, bool model_only = false);
     ~common_init_result();
 
     llama_model * model();
     llama_context * context();
+    llama_current_index * local_point();
 
     common_sampler * sampler(llama_seq_id seq_id);
     void reset_samplers();
@@ -1020,6 +1046,9 @@ private:
 };
 
 using common_init_result_ptr = std::unique_ptr<common_init_result>;
+
+bool local_field(const common_params & params, std::vector<ggml_backend_dev_t> & physical,
+                               int & first, int & second, int32_t & block_count);
 
 common_init_result_ptr common_init_from_params(common_params & params, bool model_only = false);
 
@@ -1049,6 +1078,7 @@ struct common_threadpools {
     common_threadpools & operator=(const common_threadpools &) = delete;
 
     void init(llama_context * ctx, const common_params & params);
+    void attach(llama_context * ctx) const;
 
 private:
     ggml_threadpool * threadpool       = nullptr;

@@ -32,7 +32,6 @@ extern "C" {
     typedef struct ggml_backend_reg * ggml_backend_reg_t;
     typedef struct ggml_backend_device * ggml_backend_dev_t;
 
-
     //
     // Backend buffer type
     //
@@ -198,8 +197,6 @@ extern "C" {
     GGML_API bool                          ggml_backend_dev_supports_buft(ggml_backend_dev_t device, ggml_backend_buffer_type_t buft);
     GGML_API bool                          ggml_backend_dev_offload_op(ggml_backend_dev_t device, const struct ggml_tensor * op);
 
-
-
     GGML_API bool                          ggml_backend_dev_supports_bf16(ggml_backend_dev_t device);
 
     //
@@ -218,63 +215,27 @@ extern "C" {
     typedef void   (*ggml_backend_comm_free_t)(void * comm_ctx);
     typedef bool   (*ggml_backend_comm_allreduce_tensor_t)(void * comm_ctx, struct ggml_tensor ** tensors);
 
-
-
-
-
-
     typedef bool   (*ggml_backend_comm_allreduce_rank_can_t)(void * comm_ctx, struct ggml_tensor ** tensors, bool exact);
     typedef bool   (*ggml_backend_comm_allreduce_rank_t)    (void * comm_ctx, size_t rank, struct ggml_tensor * tensor, bool exact);
 
-
-
-
-
-
     typedef bool   (*ggml_backend_capture_begin_t) (ggml_backend_t backend);
     typedef void * (*ggml_backend_capture_end_t)   (ggml_backend_t backend);
-
-
-
 
     typedef void * (*ggml_backend_capture_update_t)(ggml_backend_t backend, void * exec);
     typedef bool   (*ggml_backend_capture_launch_t)(ggml_backend_t backend, void * exec);
     typedef void   (*ggml_backend_capture_free_t)  (void * exec);
 
-
-
-
     typedef bool   (*ggml_backend_graph_prefill_sized_t)(const struct ggml_cgraph * cgraph);
     typedef void   (*ggml_backend_set_graph_uncached_t)(ggml_backend_t backend, bool uncached);
     typedef bool   (*ggml_backend_comm_allreduce_rank_capturable_t)(void * comm_ctx, struct ggml_tensor ** tensors, bool exact);
 
-
-
-
-
-
-
-
-
     typedef bool   (*ggml_backend_comm_reduce_scatter_rank_can_t)(void * comm_ctx, struct ggml_tensor ** srcs, struct ggml_tensor ** dsts, int axis);
     typedef bool   (*ggml_backend_comm_reduce_scatter_rank_t)    (void * comm_ctx, size_t rank, struct ggml_tensor * src_full, struct ggml_tensor * dst_slice, int axis, int64_t col_off);
-
-
-
 
     typedef bool   (*ggml_backend_comm_allgather_rank_can_t)(void * comm_ctx, struct ggml_tensor ** srcs, struct ggml_tensor ** dsts, int axis);
     typedef bool   (*ggml_backend_comm_allgather_rank_t)    (void * comm_ctx, size_t rank, struct ggml_tensor * src_slice, struct ggml_tensor * dst_full, int axis, int64_t col_off);
 
-
-
-
     typedef bool   (*ggml_backend_comm_allgather_rank_available_t)(void * comm_ctx);
-
-
-
-
-
-
 
     typedef void   (*ggml_backend_comm_connect_t)(void * comm_ctx, int64_t ne_allreduce, int64_t ne_reduce_scatter);
 
@@ -419,10 +380,10 @@ extern "C" {
 
     GGML_API ggml_backend_buffer_type_t ggml_backend_sched_get_buffer_type(ggml_backend_sched_t sched, ggml_backend_t backend);
     GGML_API size_t                     ggml_backend_sched_get_buffer_size(ggml_backend_sched_t sched, ggml_backend_t backend);
+    GGML_API ggml_backend_buffer_t      ggml_backend_sched_get_buffer(ggml_backend_sched_t sched, ggml_backend_t backend);
 
     GGML_API void                 ggml_backend_sched_set_tensor_backend(ggml_backend_sched_t sched, struct ggml_tensor * node, ggml_backend_t backend);
     GGML_API ggml_backend_t       ggml_backend_sched_get_tensor_backend(ggml_backend_sched_t sched, struct ggml_tensor * node);
-
 
     GGML_API int                  ggml_backend_sched_get_tensor_backend_id(ggml_backend_sched_t sched, struct ggml_tensor * node);
 
@@ -435,21 +396,14 @@ extern "C" {
     GGML_API enum ggml_status     ggml_backend_sched_graph_compute_async(ggml_backend_sched_t sched, struct ggml_cgraph * graph);
     GGML_API void                 ggml_backend_sched_synchronize(ggml_backend_sched_t sched);
 
-
-
-
     GGML_API void                 ggml_backend_sched_set_n_stages(ggml_backend_sched_t sched, int n_stages);
-
 
     GGML_API bool                 ggml_backend_sched_pipeline_begin(ggml_backend_sched_t sched, struct ggml_cgraph * graph, int64_t ubatch_id);
 
-
     GGML_API int                  ggml_backend_sched_pipeline_next_stage(ggml_backend_sched_t sched);
 
-
-
+    GGML_API void                 ggml_backend_sched_pipeline_wait_shape_change(ggml_backend_sched_t sched);
     GGML_API void                 ggml_backend_sched_pipeline_wait_next_stage(ggml_backend_sched_t sched);
-
 
     GGML_API enum ggml_status     ggml_backend_sched_pipeline_submit(ggml_backend_sched_t sched, int64_t ubatch_id);
 
@@ -457,30 +411,19 @@ extern "C" {
 
     GGML_API void                 ggml_backend_sched_pipeline_advance(ggml_backend_sched_t sched);
 
-
-
     GGML_API void                 ggml_backend_sched_wait_submitted(ggml_backend_sched_t sched, ggml_backend_t backend);
+
+    GGML_API void ggml_backend_sched_tensor_get_async(ggml_backend_sched_t sched, ggml_backend_t backend,
+            struct ggml_tensor * tensor, void * dst, size_t offset, size_t size);
 
 #ifdef  __cplusplus
 
-
-
-
+    GGML_API void                 ggml_backend_sched_pipeline_before(ggml_backend_sched_t sched, int backend_id, std::function<void()> fn);
     GGML_API void                 ggml_backend_sched_post_task(ggml_backend_sched_t sched, int backend_id, std::function<void()> fn);
 #endif
 
-
-
-
-
-
-
+    GGML_API void                 ggml_backend_sched_set_upload_slots(ggml_backend_sched_t sched, int slots);
     GGML_API void                 ggml_backend_sched_set_async_inputs(ggml_backend_sched_t sched, bool async_inputs);
-
-
-
-
-
 
     GGML_API void                 ggml_backend_sched_set_inputs_event(ggml_backend_sched_t sched, ggml_backend_t backend, ggml_backend_event_t event);
 
@@ -504,7 +447,6 @@ extern "C" {
 
 #define GGML_BACKEND_META_MAX_DEVICES 16
 
-
 #define GGML_BACKEND_META_MAX_SEGMENTS 4
 
     enum ggml_backend_meta_split_axis {
@@ -516,7 +458,6 @@ extern "C" {
 
         GGML_BACKEND_SPLIT_AXIS_MIRRORED = 10, // all values on all backends
         GGML_BACKEND_SPLIT_AXIS_PARTIAL  = 11, // each backend has a partial sum
-
 
         GGML_BACKEND_SPLIT_AXIS_LOCAL_PARTIAL = 12,
 
@@ -535,16 +476,13 @@ extern "C" {
         //   - some tensors have an inhomogenenous data layout along the split axis,
         //     those tensors are divided into segments which are each individually split across devices
         //     (this usually happens when multiple tensors are fused into a single one)
-        //   - ne has one entry per segment and device and that segment repeats nr times;
-        //     when has_off is false, in total when accounting for repetitions the segments add up to ggml_tensor::ne for that axis,
+
         //     the outer/inner loops are over segments/devices like [seg0_dev0_r0, seg0_dev1_r0, seg0_dev0_r1, seg0_dev1_r1, seg1_dev0_r0, seg1_dev1_r0],
         //   - for example, a transformer may have a fused QKV matrix rather than 3 matrices, those would be 3 separate segments
         //     that each need to be split individually across devices so that each device gets a slice of Q, K, and V,
         //     the Q matrix can be larger than the K and V matrices so this can either be expressed as 3 segments or as 2 segments
         //     where the segment for K/V repeats twice
-        //   - if has_off is true the source offsets in off are used instead of the accumulated lengths of ne,
-        //     which allows the slices of different devices to overlap; off has the same shape/units as ne,
-        //     nr[s] must be 1 in this case as repeats have no explicit offsets
+
         int64_t  ne[GGML_BACKEND_META_MAX_SEGMENTS*GGML_BACKEND_META_MAX_DEVICES];
         uint32_t nr[GGML_BACKEND_META_MAX_SEGMENTS];
         uint32_t n_segments;
@@ -562,72 +500,69 @@ extern "C" {
     GGML_API ggml_backend_dev_t ggml_backend_meta_device(
         ggml_backend_dev_t * devs, size_t n_devs, ggml_backend_meta_get_split_state_t get_split_state, void * get_split_state_ud);
 
+    GGML_API ggml_backend_dev_t ggml_backend_meta_device_domain(
+        ggml_backend_dev_t * devs, size_t n_devs, ggml_backend_meta_get_split_state_t get_split_state, void * get_split_state_ud, int group_index);
+
+    GGML_API void ggml_backend_meta_set_pipeline(bool active);
+    GGML_API bool ggml_backend_meta_pipeline_mode(void);
+
+    GGML_API void ggml_backend_meta_set_across_relay(bool active);
+    GGML_API bool ggml_backend_meta_across_relay(void);
 
     GGML_API bool               ggml_backend_dev_is_meta        (ggml_backend_dev_t dev);
     GGML_API size_t             ggml_backend_meta_dev_n_devs    (ggml_backend_dev_t meta_dev);
     GGML_API ggml_backend_dev_t ggml_backend_meta_dev_simple_dev(ggml_backend_dev_t meta_dev, size_t index);
 
+    GGML_API int                ggml_backend_meta_dev_domain    (ggml_backend_dev_t meta_dev);
+
+    GGML_API bool               ggml_backend_dev_direct_link    (ggml_backend_dev_t a, ggml_backend_dev_t b);
+
+    GGML_API ggml_backend_t     ggml_backend_meta_simple_backend (ggml_backend_t meta_backend, size_t index);
 
     GGML_API bool ggml_backend_buffer_is_meta(ggml_backend_buffer_t buf);
 
-
-
-
     GGML_API void ggml_backend_meta_comm_connect(ggml_backend_t backend, int64_t ne_allreduce, int64_t ne_reduce_scatter);
-
-
-
-
 
     GGML_API ggml_backend_buffer_type_t ggml_backend_meta_mapped_weights_buffer_type(ggml_backend_dev_t meta_dev);
 
-
-
-
+    GGML_API ggml_backend_buffer_t ggml_backend_meta_alias_mapped_weight(ggml_backend_dev_t dst,
+            struct ggml_tensor * alias, const struct ggml_tensor * src, bool no_alloc);
 
     GGML_API bool ggml_backend_meta_buft_is_device_mapped(ggml_backend_buffer_type_t buft);
 
-
-
     GGML_API bool ggml_backend_buft_is_device_mapped(ggml_backend_buffer_type_t buft);
 
+    GGML_API struct ggml_tensor * ggml_backend_meta_rank_tensor(const struct ggml_tensor * tensor, size_t rank);
 
+    typedef struct ggml_meta_channel * ggml_meta_exchange_t;
+    GGML_API ggml_meta_exchange_t ggml_meta_exchange_new(ggml_backend_t producer, ggml_backend_t consumer,
+            size_t from_rank, size_t to_rank, struct ggml_tensor * first, struct ggml_tensor * second);
+    GGML_API bool ggml_backend_meta_exchange_async(ggml_meta_exchange_t channel, size_t slot, uint64_t generation,
+            const struct ggml_tensor * src, size_t bytes, ggml_backend_event_t source_ready, size_t * submitted_cross_bytes);
+    GGML_API bool ggml_meta_exchange_release(ggml_meta_exchange_t channel, size_t slot, uint64_t generation, size_t reader);
+    GGML_API void ggml_meta_exchange_free(ggml_meta_exchange_t channel);
 
+    GGML_API bool ggml_meta_sched_transfer(ggml_backend_t producer, ggml_backend_t consumer,
+            const struct ggml_tensor * src, struct ggml_tensor * dst, ggml_backend_event_t producer_ready,
+            ggml_backend_event_t slot_readers, size_t * bytes);
+
+    GGML_API bool ggml_backend_meta_exchange_rows(ggml_backend_t src_backend, struct ggml_tensor * src, size_t src_row,
+            ggml_backend_t dst_backend, struct ggml_tensor * dst, size_t dst_row, size_t rows, ggml_backend_event_t previous_readers);
+
+    GGML_API bool ggml_backend_meta_wait_event(ggml_backend_t simple_backend, ggml_backend_event_t meta_event);
 
     GGML_API void ggml_backend_meta_copy_mirrored_async(ggml_backend_t backend,
             const struct ggml_tensor * src, size_t src_offs, struct ggml_tensor * dst, size_t dst_offs, size_t nbytes);
 
-
-
     #define GGML_BACKEND_META_ASSIST_MIN_Q  256
     #define GGML_BACKEND_META_ASSIST_MIN_KV 32768
 
-
-
     #define GGML_BACKEND_META_ASSIST_KV_WINDOW 131072
-
-
-
-
 
     struct ggml_backend_meta_assist_split {
         int32_t kv_end;
         int32_t s;
     };
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
     struct ggml_backend_meta_assist_rank {
         int32_t role;
@@ -636,9 +571,6 @@ extern "C" {
         int32_t assist_rank;
         int32_t idle_load;
         int32_t owner_dev[2];
-
-
-
 
         int32_t kv_view;
         int32_t kv_window;
@@ -651,12 +583,10 @@ extern "C" {
         int32_t kv_type;
         float   scale;
 
-
         const void * mask;
         int64_t mask_row_stride;
         int64_t mask_batch_stride;
         bool    mask_is_range;
-
 
         const void * k_src[2];
         const void * v_src[2];
@@ -674,7 +604,6 @@ extern "C" {
         const struct ggml_backend_meta_assist_split * split_src[2];
         struct ggml_backend_meta_assist_split * split_local;
 
-
         float * p_out_local;
         float * p_max_local;
         float * p_sum_local;
@@ -683,7 +612,6 @@ extern "C" {
         uint32_t * gen_local;
         uint32_t * epoch_free_local;
 
-
         void * work;
         size_t work_bytes;
     };
@@ -691,9 +619,6 @@ extern "C" {
     typedef bool   (*ggml_backend_set_assist_t)(ggml_backend_t backend, const struct ggml_backend_meta_assist_rank * desc);
     typedef bool   (*ggml_backend_assist_run_t)(ggml_backend_t backend, const struct ggml_backend_meta_assist_rank * desc);
     typedef size_t (*ggml_backend_assist_workspace_size_t)(int q_pad, int heads_q);
-
-
-
 
     struct ggml_backend_meta_assist_scratch {
         size_t  qs_offset;
@@ -704,7 +629,6 @@ extern "C" {
     };
 
     typedef bool (*ggml_backend_assist_scratch_layout_t)(const struct ggml_tensor * dst, struct ggml_backend_meta_assist_scratch * layout);
-
 
     typedef int (*ggml_backend_device_ordinal_t)(ggml_backend_t backend);
 

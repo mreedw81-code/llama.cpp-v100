@@ -72,6 +72,9 @@ struct llama_memory_breakdown_data {
     size_t context = 0; // memory allocated for the context
     size_t compute = 0; // memory allocated for temporary compute buffers
 
+    size_t compute_prefill = 0;
+    size_t compute_decode  = 0;
+
     size_t total() const {
         return model + context + compute;
     }
@@ -88,31 +91,29 @@ using llama_memory_breakdown = std::map<ggml_backend_buffer_type_t, llama_memory
 
 LLAMA_API int32_t llama_model_n_expert (const struct llama_model * model);
 
-
 LLAMA_API int32_t llama_model_n_expert_used(const struct llama_model * model);
 LLAMA_API int32_t llama_model_n_devices(const struct llama_model * model);
 
 LLAMA_API ggml_backend_dev_t llama_model_get_device(const struct llama_model * model, int i);
 
-
-
 LLAMA_API struct ggml_backend_meta_split_state llama_model_tensor_split_state(
         const struct llama_model * model, const struct ggml_tensor * tensor);
 
-
-
+LLAMA_API struct ggml_backend_meta_split_state llama_model_tensor_split_state_domain(
+        const struct llama_model * model, const struct ggml_tensor * tensor, int group_index);
 
 LLAMA_API std::vector<ggml_backend_dev_t> llama_default_devices();
 
-
-
+inline llama_split_mode llama_encode_device_mode(llama_split_mode mode, size_t extents) {
+    return mode == LLAMA_SPLIT_MODE_TENSOR && extents > 1 ? LLAMA_SPLIT_MODE_GROUP : mode;
+}
+inline size_t llama_left_point(llama_split_mode mode) {
+    return mode == LLAMA_SPLIT_MODE_GROUP ? 2u : mode == LLAMA_SPLIT_MODE_TENSOR ? 1u : 0u;
+}
 
 const std::vector<std::pair<std::string, ggml_tensor *>> & llama_internal_get_tensor_map(const llama_model * model);
 
 LLAMA_API llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * ctx);
-
-
-
 
 LLAMA_API const std::vector<std::pair<std::string, ggml_tensor *>> & llama_internal_get_memory_tensors(const llama_context * ctx);
 
@@ -122,11 +123,6 @@ LLAMA_API std::vector<ggml_backend_buffer_t> llama_memory_get_buffers(const llam
 // Turn the KV cache attention rotation on or off for the contexts created from this model.
 // Useful for testing purposes.
 LLAMA_API void llama_model_set_attn_rot(struct llama_model * model, bool value);
-
-
-
-
-
 
 LLAMA_API void llama_internal_comm_connect(llama_context * ctx);
 
@@ -156,9 +152,7 @@ LLAMA_API bool llama_batch_ext_set_decision_order(struct llama_batch_ext * batch
 
 // mirrors:
 // LLAMA_API float * llama_get_embeddings(struct llama_context * ctx);
-// Both force a full synchronize() to read the host copy. The MTP draft no longer uses them
-// (it reads the device sink), but the other draft implementations (dflash, eagle3, dspark)
-// and tools/imatrix still do
+
 LLAMA_API float * llama_get_embeddings_nextn(struct llama_context * ctx);
 
 // LLAMA_API float * llama_get_embeddings_ith(struct llama_context * ctx, int32_t i);
@@ -171,114 +165,61 @@ LLAMA_API void llama_set_embeddings_layer_inp(struct llama_context * ctx, uint32
 // LLAMA_API float * llama_get_embeddings(struct llama_context * ctx);
 LLAMA_API float * llama_get_embeddings_layer_inp(struct llama_context * ctx, uint32_t lid);
 
-
-
-
 LLAMA_API bool llama_enable_layer_inp_sink(struct llama_context * ctx, const uint32_t * lids, uint32_t n_layers);
-
-
-
 
 LLAMA_API bool llama_context_link_embd(struct llama_context * ctx_tgt, struct llama_context * ctx_dft);
 
-
-
-
 LLAMA_API void llama_set_embd_source(struct llama_context * ctx, bool enable, int32_t token_offset);
-
-
 
 LLAMA_API bool llama_layer_inp_sink_get(struct llama_context * ctx, size_t token_offset, size_t n_tokens, float * dst);
 
-
 LLAMA_API int32_t llama_layer_inp_sink_col(struct llama_context * ctx, llama_seq_id seq_id, llama_pos pos);
 
-
-
-
-
-
+LLAMA_API bool llama_model_h_nextn_sink_ok(const struct llama_model * model);
 
 LLAMA_API bool llama_model_h_nextn_sink_ok(const struct llama_model * model);
 
 LLAMA_API bool llama_enable_h_nextn_sink(struct llama_context * ctx, bool is_target, uint32_t n_h_rows);
 
-
-
-
 LLAMA_API bool llama_context_link_h_nextn(struct llama_context * ctx_tgt, struct llama_context * ctx_dft);
-
-
-
 
 LLAMA_API void llama_set_h_source(struct llama_context * ctx, bool enable, const int32_t * cols, size_t n_cols);
 
-
-
-
 LLAMA_API void llama_set_h_src_group(struct llama_context * ctx, int32_t group);
 
-
-
 LLAMA_API int32_t llama_h_nextn_sink_group(struct llama_context * ctx);
-
-
-
+LLAMA_API uint64_t llama_mtp_sink_generation(struct llama_context * ctx);
+LLAMA_API bool llama_mtp_can_defer_sink(struct llama_context * ctx);
+LLAMA_API int32_t llama_mtp_max_pending(struct llama_context * ctx);
+LLAMA_API bool llama_mtp_can_overlap_tail(struct llama_context * ctx, uint32_t tokens, int32_t pending_group);
+LLAMA_API void llama_mtp_defer_sink(struct llama_context * ctx, bool enable);
+LLAMA_API void llama_mtp_select_sink(struct llama_context * ctx, int32_t group, uint64_t generation);
+LLAMA_API void llama_mtp_release_sink(struct llama_context * ctx, uint64_t generation);
 
 LLAMA_API void llama_set_h_sink_offset(struct llama_context * ctx, int32_t offset);
 
-
-
-
 LLAMA_API void llama_set_h_sink_write(struct llama_context * ctx, bool write);
-
-
-
-
-
 
 LLAMA_API void llama_set_h_sink_first_pos(struct llama_context * ctx, llama_seq_id seq_id, llama_pos pos_first);
 
-
-
-
-
-
 LLAMA_API bool llama_h_nextn_sink_capture(struct llama_context * ctx, const int32_t * src_cols, size_t n_cols);
-
-
 
 LLAMA_API bool llama_h_nextn_sink_get(struct llama_context * ctx, int32_t group, size_t token_offset, size_t n_tokens, float * dst);
 
-
 LLAMA_API int32_t llama_h_nextn_sink_col(struct llama_context * ctx, llama_seq_id seq_id, llama_pos pos);
-
-
-
 
 LLAMA_API bool llama_synchronize_ubatch(struct llama_context * ctx, int64_t ubatch_id);
 
-
-
-
 LLAMA_API void llama_synchronize_outputs(struct llama_context * ctx);
-
-
-
 
 LLAMA_API void llama_set_logits_topk_only(struct llama_context * ctx, bool only);
 
-
-
-
-
-
-
+LLAMA_API void llama_draft_ring_end(struct llama_context * ctx);
 LLAMA_API bool llama_draft_ring_enable(struct llama_context * ctx, int32_t n_max, bool with_p);
-LLAMA_API void llama_draft_ring_begin(struct llama_context * ctx, const llama_token * ids, size_t n);
+LLAMA_API void llama_draft_ring_begin(struct llama_context * ctx, const llama_seq_id * seqs, const llama_token * ids, size_t n);
 
-LLAMA_API const llama_token * llama_draft_ring_tokens(const struct llama_context * ctx, int32_t step);
-LLAMA_API const float       * llama_draft_ring_p     (const struct llama_context * ctx, int32_t step);
+LLAMA_API const llama_token * llama_draft_ring_tokens(const struct llama_context * ctx, int32_t step, llama_seq_id seq);
+LLAMA_API const float       * llama_draft_ring_p     (const struct llama_context * ctx, int32_t step, llama_seq_id seq);
 
 LLAMA_API llama_context * llama_get_ctx_other(struct llama_context * ctx);
 
@@ -298,3 +239,44 @@ LLAMA_API uint32_t        llama_model_target_layer_ids_n(const struct llama_mode
 // if out is nullptr, returns the number of tokens without writing to out
 // caller must allocate enough memory for out before calling
 LLAMA_API uint32_t llama_model_get_tok_embd(const struct llama_model * model, float * out);
+
+#include "ggml-backend.h"
+#include "llama.h"
+#include "../ggml/src/ggml-backend-impl.h"
+
+#include <cstddef>
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
+
+struct llama_context;
+struct llama_model;
+
+LLAMA_API void llama_single_cell(llama_model & model, uint32_t ubatch, size_t members);
+
+class llama_current_index {
+public:
+    LLAMA_API llama_current_index();
+    LLAMA_API ~llama_current_index();
+    LLAMA_API bool init(const char * path, llama_model_params pp, llama_model_params resident_ctx,
+            llama_context_params ctx, const std::vector<ggml_backend_dev_t> & devices,
+            const std::vector<size_t> & rank_rows, const std::vector<size_t> & capacity,
+            size_t admitted_reference_bytes, uint32_t mtp_rows = 0);
+
+    using saved_frame = bool (*)(void *, llama_context &, llama_context &, llama_context &);
+    LLAMA_API bool small_block(llama_context & draft, void * driver, saved_frame prepare, saved_frame publish);
+    LLAMA_API bool fixed_group(size_t entry_choice, bool verify = true);
+    LLAMA_API int decode(size_t entry_choice, const llama_batch & batch);
+    LLAMA_API size_t default_frame() const;
+    LLAMA_API llama_context * active_context() const;
+    LLAMA_API llama_context * current_sample(size_t entry_choice) const;
+    LLAMA_API uint32_t batch_limit() const;
+    LLAMA_API size_t request_index(size_t count) const;
+    LLAMA_API bool has_mtp() const;
+
+    LLAMA_API llama_context * current_field() const;
+private:
+    struct impl;
+    std::unique_ptr<impl> state;
+};

@@ -1,3 +1,6 @@
+#include "llama-layer-split.h"
+#include "../ggml/src/ggml-safe-io-authority.h"
+#include "../ggml/src/ggml-backend-impl.h"
 #include "llama-model.h"
 
 #include "llama-arch.h"
@@ -41,6 +44,193 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+
+#include "llama-context.h"
+#include <set>
+
+bool llama_current_index::impl::main_frame(entry_index & p) const {
+        std::set<const ggml_tensor *> seen;
+        auto add = [&](ggml_tensor * t) {
+            if (!t || !ggml_nelements(t) || t->view_src || t->op != GGML_OP_NONE || !t->buffer ||
+                    !check_area(t->buffer) || ggml_backend_buffer_get_usage(t->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) return true;
+            if (!seen.insert(t).second) return true;
+            if (!ready_field(t)) return false;
+            const auto dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(t->buffer));
+            const auto it = std::find(devices.begin(), devices.end(), dev);
+            if (it == devices.end() || !t->data) return false;
+            p.weights.push_back({t, size_t(it - devices.begin())});
+            if (std::find(p.item_handles.begin(), p.item_handles.end(), t->buffer) == p.item_handles.end()) {
+                p.item_handles.push_back(t->buffer);
+            }
+            return true;
+        };
+        for (const auto & e : p.model->tensors_by_name) {
+            auto * t = e.second;
+            if (!t || !t->buffer || t->view_src || (t->flags & GGML_TENSOR_FLAG_EXPERT)) continue;
+            if (!ggml_backend_buffer_is_meta(t->buffer)) {
+                if (!add(t)) return false;
+            } else {
+                const auto dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(t->buffer));
+                for (size_t j = 0; j < ggml_backend_meta_dev_n_devs(dev); ++j) {
+                    if (!add(ggml_next_column(t, j))) return false;
+                }
+            }
+        }
+        return true;
+    }
+llama_current_index::llama_current_index() = default;
+llama_current_index::~llama_current_index() = default;
+
+static llama_model * load_model_file(const char * path, const llama_model_params & model_params) {
+    return llama_model_load_from_file(path, model_params);
+}
+
+bool llama_current_index::init(const char * path, llama_model_params pp, llama_model_params resident_ctx,
+        llama_context_params ctx, const std::vector<ggml_backend_dev_t> & devices,
+        const std::vector<size_t> & rank_rows, const std::vector<size_t> & capacity, size_t admitted_reference_bytes, uint32_t mtp_rows) {
+    if (state || !path || devices.empty() || devices.size() != rank_rows.size() || devices.size() != capacity.size()) return false;
+    auto next = std::make_unique<impl>();
+    next->devices = devices;
+    next->mtp_rows = mtp_rows;
+    ggml_rebind::first_point cursor[2];
+    std::vector<ggml_backend_buffer_t> owners;
+    ggml_backend_reg_t cuda_reg = nullptr;
+    for (size_t i = 0; i < devices.size(); ++i) {
+        auto dev = devices[i];
+        if (!dev || !capacity[i] || ggml_backend_dev_is_meta(dev)) return false;
+        auto reg = ggml_backend_dev_backend_reg(dev);
+        if (!reg) return false;
+        if (!cuda_reg) cuda_reg = reg;
+        auto regular = reinterpret_cast<ggml_rebind::make_view>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_view_create"));
+        auto right_point = reinterpret_cast<ggml_rebind::make_view>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_view_create_single"));
+        if (!regular || !right_point) return false;
+        auto type = ggml_backend_dev_buffer_type(dev);
+        ggml_rebind::view_ptr owner(ggml_backend_buft_alloc_buffer(type, capacity[i]));
+        if (!owner) return false;
+        for (auto * prior : owners) if (ggml_backend_buffer_get_type(prior) == type) return false;
+        owners.push_back(owner.get());
+        cursor[0].entries.push_back({type, owner.get(), regular, 0});
+        cursor[1].entries.push_back({type, owner.get(), right_point, 0});
+        next->arena.push_back(std::move(owner));
+    }
+    using set_reserve_fn = void (*)(int, void *, size_t, const void *);
+    using get_ord_fn    = int (*)(ggml_backend_t);
+    auto set_reserve = cuda_reg ? reinterpret_cast<set_reserve_fn>(ggml_backend_reg_get_proc_address(cuda_reg, "ggml_backend_cuda_set_aux_buffer")) : nullptr;
+    auto get_ord    = cuda_reg ? reinterpret_cast<get_ord_fn>(ggml_backend_reg_get_proc_address(cuda_reg, "ggml_backend_cuda_get_device_ordinal")) : nullptr;
+
+    pp.load_mode     = LLAMA_LOAD_MODE_NONE;
+    resident_ctx.load_mode = LLAMA_LOAD_MODE_NONE;
+    llama_model_params params[2]{pp, resident_ctx};
+    constexpr size_t record_count = 2;
+    for (size_t entry_index = 0; entry_index < record_count; ++entry_index) {
+        std::vector<int> armed_ordinals;
+        struct right_group {
+            bool active = false;
+            set_reserve_fn fn = nullptr;
+            std::vector<int> * ords = nullptr;
+            ~right_group() {
+                if (active) {
+                    ggml_backend_meta_set_shared_backends(nullptr, 0);
+                    ggml_backend_meta_set_shared_mapped_tensors(nullptr, 0);
+                    if (fn && ords) {
+                        for (int ord : *ords) fn(ord, nullptr, 0, nullptr);
+                    }
+                }
+            }
+        } guard;
+        std::vector<const ggml_tensor *> shared_mapped;
+        if (entry_index == 1) {
+            if (!next->shared_backends.empty()) {
+                ggml_backend_meta_set_shared_backends(next->shared_backends.data(), next->shared_backends.size());
+            }
+            if (next->entry_list[0].model) {
+                for (const auto & entry : next->entry_list[0].model->tensors_by_name) {
+                    const ggml_tensor * t = entry.second;
+                    if (t && t->buffer && t->data && !t->view_src && !(t->flags & GGML_TENSOR_FLAG_EXPERT) &&
+                            ggml_backend_buft_is_device_mapped(ggml_backend_buffer_get_type(t->buffer))) {
+                        shared_mapped.push_back(t);
+                    }
+                }
+                if (!shared_mapped.empty()) {
+                    ggml_backend_meta_set_shared_mapped_tensors(shared_mapped.data(), shared_mapped.size());
+                }
+            }
+
+            if (set_reserve && get_ord && next->current_record.size() == next->shared_backends.size()) {
+                for (size_t i = 0; i < next->shared_backends.size(); ++i) {
+                    auto b = next->current_record[i];
+                    if (b && next->shared_backends[i]) {
+                        const int ord = get_ord(next->shared_backends[i]);
+                        void * base = ggml_backend_buffer_get_base(b);
+                        const size_t sz = ggml_backend_buffer_get_size(b);
+                        if (ord >= 0 && base && sz > 0) {
+                            set_reserve(ord, base, sz, next.get());
+                            armed_ordinals.push_back(ord);
+                        }
+                    }
+                }
+            }
+            guard.active = true;
+            guard.fn = set_reserve;
+            guard.ords = &armed_ordinals;
+        }
+        ggml_rebind::full_unit allocation(cursor[entry_index], entry_index == 1);
+        auto & p = next->entry_list[entry_index];
+        p.model.reset(load_model_file(path, params[entry_index]));
+        if (!p.model) return false;
+        if (entry_index == 1) llama_single_cell(*p.model, ctx.n_ubatch ? ctx.n_ubatch : ctx.n_batch, devices.size());
+        p.ctx.reset(llama_init_from_model(p.model.get(), ctx));
+        if (!p.ctx) return false;
+        if (entry_index == 0) {
+            next->shared_backends.assign(devices.size(), nullptr);
+            next->current_record.assign(devices.size(), nullptr);
+            for (const auto & bp : p.ctx->get_backends()) {
+                ggml_backend_t b = bp.get();
+                ggml_backend_dev_t d = b ? ggml_backend_get_device(b) : nullptr;
+                for (size_t i = 0; i < devices.size(); ++i) {
+                    if (d == devices[i]) {
+                        next->shared_backends[i] = b;
+                        next->current_record[i] = ggml_backend_sched_get_buffer(p.ctx->get_sched(), b);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    next->first_fn = reinterpret_cast<impl::item_fn>(ggml_backend_reg_get_proc_address(cuda_reg, "ggml_backend_cuda_unpack_weights"));
+    next->second_fn = reinterpret_cast<impl::item_fn>(ggml_backend_reg_get_proc_address(cuda_reg, "ggml_backend_cuda_pack_weights"));
+    next->check_item = reinterpret_cast<impl::item_test_fn>(ggml_backend_reg_get_proc_address(cuda_reg, "ggml_backend_cuda_weights_packed"));
+    next->ready_field = reinterpret_cast<impl::item_test_fn>(ggml_backend_reg_get_proc_address(cuda_reg, "ggml_backend_cuda_register_weights"));
+    next->check_area = reinterpret_cast<impl::area_test_fn>(ggml_backend_reg_get_proc_address(cuda_reg, "ggml_backend_cuda_is_storage"));
+    next->mark_item = reinterpret_cast<impl::mark_fn>(ggml_backend_reg_get_proc_address(cuda_reg, "ggml_backend_cuda_activate_view"));
+    next->apply_item = reinterpret_cast<impl::finish_fn>(ggml_backend_reg_get_proc_address(cuda_reg, "ggml_backend_cuda_finish_async"));
+    next->end_item = reinterpret_cast<impl::end_item_fn>(ggml_backend_reg_get_proc_address(cuda_reg, "ggml_backend_cuda_mark_tensors"));
+    next->wait_item = reinterpret_cast<impl::wait_item_fn>(ggml_backend_reg_get_proc_address(cuda_reg, "ggml_backend_cuda_sync_device"));
+    next->run_batch = reinterpret_cast<impl::last_record>(ggml_backend_reg_get_proc_address(cuda_reg, "ggml_backend_cuda_convert_layout"));
+
+    if (!next->first_fn || !next->second_fn || !next->check_item || !next->ready_field || !next->check_area || !next->mark_item ||
+            !next->main_frame(next->entry_list[1])) return false;
+    size_t scratch_limit = size_t(128) << 20;
+    if (next->current_record.size() == devices.size()) {
+        size_t next_field = SIZE_MAX;
+        for (auto b : next->current_record) {
+            if (!b) { next_field = 0; break; }
+            next_field = std::min(next_field, ggml_backend_buffer_get_size(b));
+        }
+        if (next_field > (size_t(256) << 20)) {
+            const size_t avail = (next_field - (size_t(128) << 20)) & ~((size_t(16) << 20) - 1);
+            scratch_limit = std::min<size_t>(size_t(512) << 20, std::max<size_t>(size_t(128) << 20, avail));
+        }
+    }
+    if (!next->task_control.configure_contexts(owners, rank_rows, *next->entry_list[0].ctx,
+            *next->entry_list[1].ctx, admitted_reference_bytes, scratch_limit)) return false;
+    if (!mtp_rows) (void) next->task_control.set_external_scratch(next->current_record);
+    else next->current_record.clear();
+
+    ggml_backend_meta_set_across_relay(false);
+    state = std::move(next);
+    return true;
+}
 
 static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params & params) {
     switch (arch) {
@@ -369,8 +559,9 @@ llama_model * llama_model_create(llm_arch arch, const llama_model_params & param
 
     if (model != nullptr) {
         model->arch = arch;
-        if (params.split_mode == LLAMA_SPLIT_MODE_TENSOR && !llm_arch_supports_sm_tensor(arch)) {
-            throw std::runtime_error(std::string("LLAMA_SPLIT_MODE_TENSOR not implemented for architecture '") + llm_arch_name(arch) + "'");
+        if ((params.split_mode == LLAMA_SPLIT_MODE_TENSOR || (params.group_width[0] > 0 && params.group_width[1] > 0)) &&
+                !llm_arch_supports_sm_tensor(arch)) {
+            throw std::runtime_error(std::string("split mode not implemented for architecture '") + llm_arch_name(arch) + "'");
         }
     }
 
@@ -385,9 +576,6 @@ llama_model * llama_model_create(llama_model_loader & ml, const llama_model_para
 
     return llama_model_create(arch, params);
 }
-
-
-
 
 bool attn_kv_overlap_3card(const llama_hparams & hparams, const llama_model & model, uint32_t il) {
     if (model.arch != LLM_ARCH_QWEN35) {
@@ -419,7 +607,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         (ud->model->arch == LLM_ARCH_DFLASH && hparams.dsv4_hc_mult > 0);
 
     const bool is_ep = llm_arch_uses_expert_parallel(ud->model->arch) &&
-        ud->model->split_mode() == LLAMA_SPLIT_MODE_TENSOR;
+        (ud->model->split_mode() == LLAMA_SPLIT_MODE_TENSOR || ud->model->domain_pipeline);
 
     static const std::regex pattern_q_weight        ("blk\\.\\d*\\.attn_q.weight");
     static const std::regex pattern_kv_weight       ("blk\\.\\d*\\.attn_(k|v).weight");
@@ -450,6 +638,8 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
     static const std::regex pattern_r_cache         ("cache_r_l\\d*");
     static const std::regex pattern_ple_r_cache     ("cache_ple_r_l\\d*");
     static const std::regex pattern_s_cache         ("cache_s_l\\d*");
+
+    static const std::regex pattern_gdn_cache       ("cache_gdn_l\\d*");
     static const std::regex pattern_ssm_conv1d      ("blk\\.\\d*\\.ssm_conv1d.weight");
     static const std::regex pattern_ssm_out_weight  ("blk\\.\\d*\\.ssm_out.weight");
 
@@ -476,8 +666,6 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         uint32_t il;
         size_t   rotation; // when assigning tensor slices, rotate how the rounding is done for more even allocation
     };
-
-
 
     auto split_units = [&](const int64_t ne, const int64_t g, const size_t rotation) -> std::vector<int64_t> {
         const float * tensor_split = ud->model->tensor_split();
@@ -518,15 +706,6 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             }
             return ret;
         };
-
-
-
-
-
-
-
-
-
 
         auto get_rotation = [&](const uint32_t il) -> size_t {
             const size_t rotation_rr = get_il_eff(il) % ud->n_devices;
@@ -627,8 +806,6 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             }
         }
 
-        // the qsa indexer has one key head and its projections are mirrored, so its cache cannot be split (k: the indexer
-        // keys, or the pooled keys of the compact layout; r: the compact layout's raw-key ring)
         if (std::regex_match(tensor_name, pattern_idx_cache)) {
             return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_MIRRORED);
         }
@@ -638,11 +815,9 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_MIRRORED);
         }
 
-
         if (std::regex_match(tensor_name, pattern_kv_rot)) {
             return {GGML_BACKEND_SPLIT_AXIS_MIRRORED, tensor, 0, 0};
         }
-
 
         if (std::regex_match(tensor_name, pattern_layer_inp_sink)) {
             return {GGML_BACKEND_SPLIT_AXIS_MIRRORED, tensor, 0, 0};
@@ -695,6 +870,10 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             }
             return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0, "ssm_out.weight");
         }
+        if (std::regex_match(tensor_name, pattern_gdn_cache)) {
+
+            return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_MIRRORED);
+        }
         if (std::regex_match(tensor_name, pattern_ssm_conv1d)) {
             return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1, "ssm_out.weight");
         }
@@ -709,17 +888,12 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
                  std::regex_match(tensor_name, pattern_ffn_gate_up_weight) ||
                  std::regex_match(tensor_name, pattern_ffn_down_weight))) {
 
-
-
             tensor_config tc = get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_2);
             tc.rotation = 0;
             return tc;
         }
         if (is_ep && (std::regex_match(tensor_name, pattern_ffn_up_shexp_weight) ||
                       std::regex_match(tensor_name, pattern_ffn_gate_shexp_weight))) {
-
-
-
 
             return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1, "ffn_down_shexp.weight");
         }
@@ -1004,9 +1178,6 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             }
             if (is_ep && tensor_name.find("_shexp") != std::string::npos) {
 
-
-
-
                 GGML_ASSERT(segments.size() == 1);
                 return {std::lcm(blck_size, (int64_t) 64)};
             }
@@ -1014,8 +1185,6 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             GGML_ASSERT(segments.size() == 1);
             return {blck_size_perf};
         }
-
-
 
         if (std::regex_match(tensor_name, pattern_output_weight) || std::regex_match(tensor_name, pattern_output_bias)) {
             GGML_ASSERT(segments.size() == 1);
@@ -1041,14 +1210,12 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         if (attn_3card && (std::regex_match(tensor_name, pattern_qkv_weight) || std::regex_match(tensor_name, pattern_qkv_bias) ||
                 is_sep_qkv || std::regex_match(tensor_name, pattern_kv_cache))) {
 
-
             const int64_t n_embd_head_k = hparams.n_embd_head_k(tc.il);
             const int64_t n_embd_head_v = hparams.n_embd_head_v(tc.il);
             const int64_t n_head_d      = hparams.n_head(tc.il) / ud->n_devices;
             const int64_t n_gqa         = hparams.n_gqa(tc.il);
             split_state.has_off = true;
             if (is_sep_qkv) {
-
 
                 const bool is_q = std::regex_match(tensor_name, pattern_q_weight) || std::regex_match(tensor_name, pattern_q_bias);
                 const bool is_v = tensor_name.find("attn_v") != std::string::npos;
@@ -1109,7 +1276,6 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         }
         split_state.n_segments = segments.size();
         if (attn_3card && (std::regex_match(tensor_name, pattern_attn_out_weight) || std::regex_match(tensor_name, pattern_attn_sinks))) {
-
 
             int64_t off = 0;
             for (size_t j = 0; j < ud->n_devices; j++) {
@@ -1474,9 +1640,6 @@ struct llama_model::impl {
     impl() = default;
     ~impl() = default;
 
-
-
-
     struct expert_assignment_holder {
         uint32_t id = 0;
         expert_assignment_holder() = default;
@@ -1487,6 +1650,7 @@ struct llama_model::impl {
         }
     };
     expert_assignment_holder expert_assignment;
+    std::vector<const ggml_tensor *> short_record;
 
     uint64_t n_elements = 0;
 
@@ -1588,12 +1752,6 @@ static bool buft_is_device_expert(ggml_backend_buffer_type_t buft) {
         ggml_backend_reg_get_proc_address(reg, "ggml_backend_buft_is_device_expert");
     return is_expert != nullptr && is_expert(buft);
 }
-
-
-
-
-
-
 
 static bool tensor_override_is_on_gpu(const llama_model_tensor_buft_override & over) {
     if (over.buft == nullptr) {
@@ -1973,7 +2131,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             LLAMA_LOG_DEBUG("load_tensors: layer %3d assigned to device %s, is_swa = %d\n", il, ggml_backend_dev_name(cpu_dev), is_swa);
             return {cpu_dev, &pimpl->cpu_buft_list};
         }
-        const int layer_gpu = std::upper_bound(splits.begin(), splits.begin() + n_devices(), float(il - i_gpu_start)/act_gpu_layers) - splits.begin();
+        const float fraction = llama_layer_split_fraction(il, i_gpu_start, act_gpu_layers, n_layer_all);
+        const int layer_gpu = domain_pipeline ? (il >= (params.local_part > 0 ? params.local_part : (n_layer_all + 1)/2) ? 1 : 0) :
+                std::upper_bound(splits.begin(), splits.begin() + n_devices(), fraction) - splits.begin();
         auto * dev = devices.at(layer_gpu).dev;
         LLAMA_LOG_DEBUG("load_tensors: layer %3d assigned to device %s, is_swa = %d\n", il, ggml_backend_dev_name(dev), is_swa);
         return {dev, &pimpl->gpu_buft_list.at(dev)};
@@ -1992,12 +2152,6 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     // assign the output layer
     pimpl->dev_output = get_layer_buft_list(n_layer_all);
 
-
-
-
-
-
-
     if (hparams.ple_n_heads > 0 && !params.ple_host_read) {
         for (uint32_t il = 0; il < (uint32_t) n_layer_all; ++il) {
             if (hparams.is_ple(il)) {
@@ -2007,11 +2161,6 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             }
         }
     }
-
-
-
-
-
 
     if (!ml.no_alloc && n_layer_all > 0) {
         ml.embd.dev = pimpl->dev_layer[0].dev;
@@ -2196,8 +2345,6 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     ml.done_getting_tensors();
 
-
-
     if (per_layer_tok_embd && ml.lazy.has(per_layer_tok_embd) && !params.ple_host_read) {
         LLAMA_LOG_INFO("%s: enabling prefetch for '%s'\n", __func__, per_layer_tok_embd->name);
 
@@ -2220,9 +2367,98 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     // per-tensor activation precision policy
     prec_policy.load(ml, *this);
 
-    ml.init_mappings(true, use_mlock ? &pimpl->mlock_mmaps : nullptr);
+    const bool descriptor_only = ggml_outer_cell();
+    if (descriptor_only && (ml.use_mmap ||
+            !hdmd.weight_blocks.empty() || !hdmd.inverse_blocks.empty())) {
+        throw std::runtime_error("storage: externally backed or derived weights need a shared owner before descriptor construction");
+    }
+    if (!descriptor_only) {
+        ml.init_mappings(true, use_mlock ? &pimpl->mlock_mmaps : nullptr);
+    }
     pimpl->mappings.reserve(ml.mappings.size());
 
+    struct expert_preparation {
+        using discard_fn = void (*)(void *);
+        using activate_fn = ggml_backend_buffer_t (*)(ggml_backend_buffer_type_t, ggml_context *, void *, uint64_t, uint64_t, uint64_t, uint64_t);
+        std::unique_ptr<void, discard_fn> plan;
+        activate_fn activate;
+        uint64_t pin_bytes;
+        uint64_t write_window;
+        uint64_t manifest_bytes = 0;
+        uint64_t pin_token = 0, write_token = 0, manifest_token = 0, manifest_read_token = 0;
+    };
+    std::unordered_map<ggml_context *, expert_preparation> expert_preparations;
+    struct expert_batch_cleanup {
+        decltype(expert_preparations) & entries;
+        ~expert_batch_cleanup() {
+            const auto * authority = ggml_safe_io::authority::authority_table();
+            if (!authority || !authority->cancel_unclaimed) { return; }
+            for (const auto & item : entries) {
+                const auto & e = item.second;
+                if (e.pin_token) { authority->cancel_unclaimed(e.pin_token, e.pin_bytes); }
+                if (e.write_token) { authority->cancel_unclaimed(e.write_token, e.write_window); }
+                if (e.manifest_token) { authority->cancel_unclaimed(e.manifest_token, e.manifest_bytes); }
+                if (e.manifest_read_token) { authority->cancel_unclaimed(e.manifest_read_token, e.manifest_bytes); }
+            }
+        }
+    } cleanup_expert_batch{expert_preparations};
+    uint64_t expert_pin_total = 0;
+    uint64_t expert_write_total = 0;
+    if (!ml.no_alloc) {
+        using prepare_fn = void * (*)(ggml_backend_buffer_type_t, ggml_context *, uint64_t *, uint64_t *, uint64_t *);
+        for (auto & [key, ctx_ptr] : ml.ctx_map) {
+            auto * ctx = ctx_ptr.get();
+            auto buft = key.buft;
+            if (!ggml_get_first_tensor(ctx) || !buft_is_device_expert(buft)) {
+                continue;
+            }
+            auto reg = ggml_backend_dev_backend_reg(ggml_backend_buft_get_device(buft));
+            auto prepare = reinterpret_cast<prepare_fn>(
+                ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_expert_prepare_ctx"));
+            auto activate = reinterpret_cast<expert_preparation::activate_fn>(
+                ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_expert_activate_ctx"));
+            auto discard = reinterpret_cast<expert_preparation::discard_fn>(
+                ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_expert_discard_prepared"));
+            if (!prepare || !activate || !discard) {
+                throw std::runtime_error("expert backend is missing the prepared allocation interface");
+            }
+            expert_preparation entry{std::unique_ptr<void, expert_preparation::discard_fn>(nullptr, discard),
+                activate, 0, 0};
+            entry.plan.reset(prepare(buft, ctx, &entry.pin_bytes, &entry.write_window, &entry.manifest_bytes));
+            if (!entry.plan || entry.pin_bytes > UINT64_MAX - expert_pin_total ||
+                    entry.write_window > UINT64_MAX - expert_write_total) {
+                throw std::runtime_error("expert buffer preparation failed or aggregate size overflowed");
+            }
+            expert_pin_total += entry.pin_bytes;
+            expert_write_total += entry.write_window;
+            if (!expert_preparations.emplace(ctx, std::move(entry)).second) {
+                throw std::runtime_error("duplicate expert context in the load plan");
+            }
+        }
+        if (expert_write_total > UINT64_MAX - expert_pin_total) {
+            throw std::runtime_error("combined expert pin and write reservation overflowed");
+        }
+    }
+    using use = ggml_safe_io::authority::ops::batch_use;
+    std::vector<uint64_t> charges;
+    std::vector<use> uses;
+    std::vector<uint64_t *> destinations;
+    for (auto & item : expert_preparations) {
+        auto & e = item.second;
+        if (!e.pin_bytes) { continue; }
+        charges.insert(charges.end(), { e.pin_bytes, e.write_window, e.manifest_bytes, e.manifest_bytes });
+        uses.insert(uses.end(), { use::pack_pin, use::pack_write, use::pack_manifest, use::manifest_read });
+        destinations.insert(destinations.end(), { &e.pin_token, &e.write_token, &e.manifest_token, &e.manifest_read_token });
+    }
+    if (!charges.empty()) {
+        const auto * authority = ggml_safe_io::authority::authority_table();
+        std::vector<uint64_t> tokens(charges.size());
+        if (charges.size() > 64 || !authority || !authority->acquire_batch ||
+                !authority->acquire_batch(charges.data(), uses.data(), static_cast<unsigned>(charges.size()), tokens.data())) {
+            throw std::runtime_error("expert pack batch admission refused before writing");
+        }
+        for (size_t i = 0; i < tokens.size(); ++i) { *destinations[i] = tokens[i]; }
+    }
     // create the backend buffers
     // note: the buffers are owned by pimpl->ctxs_bufs, this is a raw-pointer view used to load the data
     std::vector<std::pair<ggml_context *, std::vector<ggml_backend_buffer_t>>> ctx_bufs;
@@ -2260,8 +2496,6 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         // a lazy context is mapped whatever the load mode, but the memory-fit pass maps nothing
         const bool is_lazy_mapped = ctx_key.lazy && !ml.no_alloc;
 
-
-
         bool ctx_has_converted = false;
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
             if (ml.is_type_converted(t)) {
@@ -2270,7 +2504,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             }
         }
 
-        if ((ml.use_mmap || is_lazy_mapped) && use_mmap_buffer && !ctx_has_converted && buffer_from_host_ptr_supported && is_default_buft) {
+        if (!descriptor_only && (ml.use_mmap || is_lazy_mapped) && use_mmap_buffer && !ctx_has_converted && buffer_from_host_ptr_supported && is_default_buft) {
             GGML_ASSERT(!ml.no_alloc);
             const size_t max_size = ggml_get_max_tensor_size(ctx);
 
@@ -2291,6 +2525,57 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                     bufs.emplace_back(buf);
                 }
             }
+
+            std::vector<ggml_tensor *> unmapped;
+            for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+                if (ml.get_weight(ggml_get_name(t)) == nullptr) {
+                    unmapped.push_back(t);
+                }
+            }
+            if (!unmapped.empty()) {
+                const size_t alignment = ggml_backend_buft_get_alignment(buft);
+                if (alignment == 0 || (alignment & (alignment - 1)) != 0) {
+                    throw std::runtime_error(format("%s: unsupported %s alignment %zu",
+                                __func__, ggml_backend_buft_name(buft), alignment));
+                }
+
+                std::vector<std::pair<ggml_tensor *, size_t>> layout;
+                layout.reserve(unmapped.size());
+                size_t size = 0;
+                for (ggml_tensor * t : unmapped) {
+                    const size_t nbytes = ggml_backend_buft_get_alloc_size(buft, t);
+                    if (size > SIZE_MAX - (alignment - 1)) {
+                        throw std::runtime_error(format("%s: offset overflow while placing tensor '%s'",
+                                    __func__, t->name));
+                    }
+                    size = GGML_PAD(size, alignment);
+                    if (nbytes > SIZE_MAX - size) {
+                        throw std::runtime_error(format("%s: size overflow while placing tensor '%s'",
+                                    __func__, t->name));
+                    }
+                    layout.emplace_back(t, size);
+                    size += nbytes;
+                }
+                const size_t max_size = ggml_backend_buft_get_max_size(buft);
+                if (size > max_size) {
+                    throw std::runtime_error(format("unable to allocate %s buffer of %zu bytes for %zu tensors without a file range (max %zu)",
+                                ggml_backend_buft_name(buft), size, unmapped.size(), max_size));
+                }
+                ggml_backend_buffer_t buf = ggml_backend_buft_alloc_buffer(buft, size);
+                if (buf == nullptr) {
+                    throw std::runtime_error(format("unable to allocate %s buffer of %zu bytes for %zu tensors without a file range",
+                                ggml_backend_buft_name(buft), size, unmapped.size()));
+                }
+
+                ggml_backend_buffer_ptr owned(buf);
+                bufs.push_back(std::move(owned));
+                for (const auto & entry : layout) {
+                    if (ggml_backend_tensor_alloc(buf, entry.first, (char *) ggml_backend_buffer_get_base(buf) + entry.second) != GGML_STATUS_SUCCESS) {
+                        throw std::runtime_error(format("%s: failed to bind tensor '%s' to %s",
+                                    __func__, entry.first->name, ggml_backend_buffer_name(buf)));
+                    }
+                }
+            }
         } else {
             ggml_backend_buffer_t buf;
             if (ml.no_alloc) {
@@ -2299,7 +2584,13 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                     t->buffer = buf; // set dummy buffer for weights so that the backend scheduler won't try to allocate them
                 }
             } else {
-                buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft); // real buffer
+                auto prepared = expert_preparations.find(ctx);
+                if (prepared != expert_preparations.end()) {
+                    auto & e = prepared->second;
+                    buf = e.activate(buft, ctx, e.plan.get(), e.pin_token, e.write_token, e.manifest_token, e.manifest_read_token);
+                } else {
+                    buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
+                }
             }
             if (buf == nullptr) {
                 throw std::runtime_error(format("unable to allocate %s buffer", ggml_backend_buft_name(buft)));
@@ -2365,23 +2656,25 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         });
     }
 
-
-
-
-
-
     for (const ggml_tensor * t : ml.expert_weights) {
         if (t->ne[2] <= 1 || t->buffer == nullptr || !ggml_backend_buffer_is_meta(t->buffer)) {
             continue;
         }
-        const ggml_backend_meta_split_state ss = llama_model_tensor_split_state(model, t);
+        ggml_backend_dev_t meta_dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(t->buffer));
+        GGML_ASSERT(meta_dev != nullptr && ggml_backend_dev_is_meta(meta_dev));
+
+        int domain_index = -1;
+        if (domain_pipeline) {
+            GGML_ASSERT(devices.size() == 2 && (meta_dev == devices[0].dev || meta_dev == devices[1].dev));
+            domain_index = (meta_dev == devices[0].dev) ? 0 : 1;
+        }
+        const ggml_backend_meta_split_state ss = domain_index >= 0
+            ? llama_model_tensor_split_state_domain(model, t, domain_index)
+            : llama_model_tensor_split_state(model, t);
         if (ss.axis != GGML_BACKEND_SPLIT_AXIS_2) {
             continue;
         }
 
-
-        ggml_backend_dev_t meta_dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(t->buffer));
-        GGML_ASSERT(meta_dev != nullptr && ggml_backend_dev_is_meta(meta_dev));
         const size_t nd = ggml_backend_meta_dev_n_devs(meta_dev);
         std::vector<int64_t> slices(nd, 0);
         for (size_t j = 0; j < nd; j++) {
@@ -2389,13 +2682,17 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 slices[j] += ss.ne[s*nd + j] * ss.nr[s];
             }
         }
+        if (domain_pipeline) {
+
+            GGML_ASSERT(devices.size() == 2 && (meta_dev == devices[0].dev || meta_dev == devices[1].dev));
+            const size_t first_members = ggml_backend_meta_dev_n_devs(devices[0].dev);
+            const size_t second_members = ggml_backend_meta_dev_n_devs(devices[1].dev);
+            std::vector<int64_t> global(first_members + second_members, 0);
+            std::copy(slices.begin(), slices.end(), global.begin() + (meta_dev == devices[0].dev ? 0 : first_members));
+            slices.swap(global);
+        }
         ml.expert_dev_slices.emplace(t, std::move(slices));
     }
-
-
-
-
-
 
     if (!ml.expert_dev_slices.empty()) {
         const ggml_tensor *          first    = ml.expert_dev_slices.begin()->first;
@@ -2409,7 +2706,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             if (sscanf(ggml_get_name(t), "blk.%d.", &layer) != 1 || layer < 0) {
                 throw std::runtime_error(format("%s: expert tensor '%s' has no layer number in its name", __func__, ggml_get_name(t)));
             }
-            if (sl != slices || t->ne[2] != n_expert) {
+            if ((!domain_pipeline && sl != slices) || sl.size() != slices.size() || t->ne[2] != n_expert) {
                 throw std::runtime_error(format("%s: expert tensors '%s' and '%s' are split over the devices differently; "
                     "the experts of a model need one assignment", __func__, ggml_get_name(first), ggml_get_name(t)));
             }
@@ -2428,29 +2725,44 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
 
         pimpl->expert_assignment.id = table;
+
+        std::vector<int> device_ids(slices.size());
+        for (size_t i = 0; i < device_ids.size(); ++i) {
+            device_ids[i] = ggml_expert_store_device_id(int(i));
+        }
+        if (!ggml_expert_assignment_set_devices(table, device_ids.data(), device_ids.size())) {
+            throw std::runtime_error("invalid device ordering for expert assignment");
+        }
         ml.expert_assignment = table;
     }
 
-    // load tensor data
-    for (auto & [ctx, bufs] : ctx_bufs) {
-        if (!ml.load_all_data(ctx, bufs, use_mlock ? &pimpl->mlock_mmaps : NULL, params.progress_callback, params.progress_callback_user_data)) {
-            return false;
+    if (descriptor_only) {
+        if (ml.expert_assignment) {
+            for (const auto & item : ml.expert_dev_slices) {
+                pimpl->short_record.push_back(item.first);
+            }
+            if (pimpl->short_record.empty()) {
+                throw std::runtime_error("storage: missing descriptor-only expert weights");
+            }
+        }
+        single_cell = true;
+    }
+
+    if (!descriptor_only) {
+        for (auto & [ctx, bufs] : ctx_bufs) {
+            if (!ml.load_all_data(ctx, bufs, use_mlock ? &pimpl->mlock_mmaps : NULL, params.progress_callback, params.progress_callback_user_data)) {
+                return false;
+            }
         }
     }
 
-
-
-
-    if (ml.expert_assignment != 0) {
+    if (!descriptor_only && ml.expert_assignment != 0) {
         ggml_expert_assignment_activate(ml.expert_assignment, ml.expert_tensors_by_table.data(), ml.expert_tensors_by_table.size());
         LLAMA_LOG_INFO("%s: %zu expert tensors laid out by the expert assignment (version %u)\n",
             __func__, ml.expert_tensors_by_table.size(), ml.expert_assignment);
     }
 
-
-
-
-    for (size_t i = 0; i < ggml_backend_reg_count(); i++) {
+    for (size_t i = 0; !descriptor_only && i < ggml_backend_reg_count(); i++) {
         ggml_backend_reg_t reg = ggml_backend_reg_get(i);
         typedef void (*ggml_backend_expert_store_model_loaded_t)(void);
         auto model_loaded = (ggml_backend_expert_store_model_loaded_t)
@@ -2459,7 +2771,6 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             model_loaded();
         }
     }
-
 
     ggml_expert_store_clear_source_hashes();
 
@@ -2470,10 +2781,6 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     }
 
     load_tensors_hadamard();
-
-
-
-
 
     if (params.ple_host_read) {
         if (per_layer_tok_embd == nullptr) {
@@ -2494,8 +2801,6 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
         if (per_layer_tok_embd->type != w->tensor->type) {
 
-
-
             throw std::runtime_error(format("%s: the n-gram table '%s' of the model has the type %s, the one in the file has the type %s",
                 __func__, per_layer_tok_embd->name,
                 ggml_type_name(per_layer_tok_embd->type), ggml_type_name(w->tensor->type)));
@@ -2506,8 +2811,6 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         ple_reader->offset    = w->offs;
         ple_reader->n_rows    = (size_t) w->tensor->ne[1];
         ple_reader->row_bytes = ggml_row_size(w->tensor->type, w->tensor->ne[0]);
-
-
 
         const size_t table_bytes = ple_reader->n_rows * ple_reader->row_bytes;
         const size_t file_size    = ml.files[w->idx]->size();
@@ -2527,14 +2830,11 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             __func__, per_layer_tok_embd->name, ple_reader->file.c_str(), ple_reader->offset,
             ple_reader->n_rows, ple_reader->row_bytes);
 
-
-
         if (!ple_reader->init()) {
             throw std::runtime_error(format("%s: the n-gram table '%s' in '%s' can not be read",
                 __func__, per_layer_tok_embd->name, ple_reader->file.c_str()));
         }
     }
-
 
     return true;
 }
@@ -2910,6 +3210,26 @@ size_t llama_model::n_devices() const {
     return devices.size();
 }
 
+bool llama_model::open_record() {
+    if (!single_cell) return false;
+    const auto table = pimpl->expert_assignment.id;
+    const auto & weights = pimpl->short_record;
+    if (table != 0) {
+        if (weights.empty()) return false;
+        ggml_expert_assignment_activate(table, weights.data(), weights.size());
+    }
+    single_cell = false;
+    return true;
+}
+
+int64_t llama_model::shared_block(int layer, int expert) const {
+    if (layer < 0 || expert < 0 || static_cast<uint32_t>(expert) >= hparams.n_expert) {
+        return -1;
+    }
+    const auto id = pimpl->expert_assignment.id;
+    return id ? ggml_expert_assignment_load_position(id, layer, expert) : expert;
+}
+
 const float * llama_model::tensor_split() const {
     return params.tensor_split;
 }
@@ -3273,7 +3593,6 @@ ggml_tensor * llama_model::get_rope_factors(const llama_cparams & cparams, int i
 
 bool llama_model::kq_range_mask_supported() const {
 
-
     return arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN4EXP;
 }
 
@@ -3420,7 +3739,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                     /* recurrent_rs_size */ std::max((uint32_t) 1, cparams.n_seq_max),
                     /* n_seq_max         */ cparams.n_seq_max,
                     /* n_rs_seq          */ cparams.n_rs_seq,
-                    /* n_ubatch          */ cparams.n_ubatch,
+                      cparams.n_ubatch,
                     /* offload           */ cparams.offload_kqv,
                     /* unified           */ cparams.kv_unified,
                     /* filter_attn       */ std::move(filter_attn),
@@ -3651,7 +3970,6 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             filter_attn = [&](uint32_t il) { return il >= hparams.n_layer(); };
                             filter_recr = [&](uint32_t)    { return false; };
 
-
                             bool mtp_qsa = false;
                             for (uint32_t il = hparams.n_layer(); il < hparams.n_layer_all; ++il) {
                                 mtp_qsa = mtp_qsa || hparams.dsv4_compress_ratios[il] > 0;
@@ -3686,7 +4004,6 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* filter_recr       */ std::move(filter_recr));
                     } else if (needs_mem_idx) {
 
-
                         const bool mtp_window = cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && cparams.n_swa_mtp > 0;
 
                         uint32_t       attn_kv_size = cparams.n_ctx_seq;
@@ -3716,21 +4033,24 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* recurrent_kv_size */ std::max((uint32_t) 1, cparams.n_seq_max),
                             /* n_seq_max         */ cparams.n_seq_max,
                             /* n_rs_seq          */ cparams.n_rs_seq,
-                            /* n_ubatch          */ cparams.n_ubatch,
+                              cparams.n_ubatch,
                             /* offload           */ cparams.offload_kqv,
                             /* unified           */ cparams.kv_unified,
                             /* filter_attn       */ std::move(filter_attn),
                             /* filter_recr       */ std::move(filter_recr),
-                            /* filter_idx        */ std::move(filter_idx));
+                            /* filter_idx        */ std::move(filter_idx),
+                               arch == LLM_ARCH_QWEN4EXP && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP
+                                     ? cparams.n_mtp_qsa_rollback : 0);
 
                         if (mtp_window) {
 
-
                             mem->get_mem_attn()->set_view_full(true);
+                            mem->get_mem_attn()->set_evict_oldest_on_full(true);
 
                             if (llama_kv_cache * mem_idx = mem->get_mem_idx()) {
 
                                 mem_idx->set_view_full(true);
+                                mem_idx->set_evict_oldest_on_full(true);
                             }
                         }
 
@@ -3876,7 +4196,6 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
     // add backend sampling layers (if any)
     llm->build_sampling();
 
-
     llm->build_logits_topk();
 
     // if the gguf model was converted with --sentence-transformers-dense-modules
@@ -3885,9 +4204,7 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
     // TODO: move reranking logic here and generalize
     llm->build_dense_out(dense_2_out_layers, dense_2_out_layers_b, dense_3_out_layers);
 
-
     llm->build_layer_inp_sink();
-
 
     llm->build_h_nextn_sink();
 
@@ -3895,7 +4212,6 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
 
     return llm->res->get_gf();
 }
-
 
 //
 // interface implementation
@@ -3915,14 +4231,18 @@ llama_model_params llama_model_default_params() {
         /*.progress_callback_user_data =*/ nullptr,
         /*.kv_overrides                =*/ nullptr,
         nullptr,
+          nullptr,
         /*.vocab_only                  =*/ false,
         /*.check_tensors               =*/ false,
         /*.use_extra_bufts             =*/ true,
         /*.no_host                     =*/ false,
         /*.no_alloc                    =*/ false,
         /*.load_mtp                    =*/ false,
-        false,
-        false,
+          false,
+          false,
+          {0, 0},
+          0,
+          false,
     };
 
     return result;
@@ -3984,7 +4304,6 @@ int32_t llama_model_n_swa(const llama_model * model) {
     }
     return model->hparams.n_swa;
 }
-
 
 uint32_t llama_model_n_cls_out(const struct llama_model * model) {
     return model->hparams.n_cls_out;
@@ -4353,7 +4672,6 @@ int32_t llama_model_n_expert(const struct llama_model * model) {
 
 int32_t llama_model_n_expert_used(const struct llama_model * model) {
 
-
     return model->hparams.n_expert_used();
 }
 
@@ -4371,6 +4689,15 @@ ggml_backend_dev_t llama_model_get_device(const struct llama_model * model, int 
 ggml_backend_meta_split_state llama_model_tensor_split_state(const struct llama_model * model, const struct ggml_tensor * tensor) {
     return llama_meta_device_get_split_state(
         tensor, const_cast<llama_meta_device_get_split_state_userdata *>(&model->get_split_state_ud));
+}
+
+ggml_backend_meta_split_state llama_model_tensor_split_state_domain(const struct llama_model * model, const ggml_tensor * tensor, int group_index) {
+
+    if (model->domain_pipeline && group_index >= 0 && group_index < 2) {
+        return llama_meta_device_get_split_state(
+            tensor, const_cast<llama_meta_device_get_split_state_userdata *>(&model->domain_split_ud[group_index]));
+    }
+    return llama_model_tensor_split_state(model, tensor);
 }
 
 void llama_model_set_attn_rot(struct llama_model * model, bool value) {
@@ -4410,9 +4737,6 @@ void llama_model_base::create_tensor_gate_up_exps(llama_layer & layer, int bid, 
     layer.ffn_gate_up_exps = create_tensor(tn(LLM_TENSOR_FFN_GATE_UP_EXPS, "weight", bid), {n_embd_, n_ff_ * 2, n_expert_}, TENSOR_NOT_REQUIRED | flags_extra);
     if (layer.ffn_gate_up_exps == nullptr && (flags_extra & TENSOR_GATE_UP_INTERLEAVE)) {
 
-
-
-
         const LLM_TN_IMPL tn_gate = tn(LLM_TENSOR_FFN_GATE_EXPS, "weight", bid);
         const LLM_TN_IMPL tn_up   = tn(LLM_TENSOR_FFN_UP_EXPS,   "weight", bid);
 
@@ -4429,8 +4753,6 @@ void llama_model_base::create_tensor_gate_up_exps(llama_layer & layer, int bid, 
                 return;
             }
         } else if (!(flags & TENSOR_NOT_REQUIRED)) {
-
-
 
             LLAMA_LOG_WARN("%s: '%s' and '%s' cannot be merged (%s / %s), loading them separately\n", __func__,
                     tn_gate.str().c_str(), tn_up.str().c_str(),

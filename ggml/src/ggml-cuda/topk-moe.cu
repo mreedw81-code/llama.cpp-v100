@@ -78,9 +78,6 @@ __device__ void sqrt_softplus_warp_inplace(float (&vals)[experts_per_thread], co
     }
 }
 
-
-
-
 template <int n>
 __device__ __forceinline__ void topk_moe_set(float (&v)[n], const int idx, const float x) {
 #pragma unroll
@@ -90,9 +87,6 @@ __device__ __forceinline__ void topk_moe_set(float (&v)[n], const int idx, const
         }
     }
 }
-
-
-
 
 template <int n>
 __device__ __forceinline__ void topk_moe_lane_argmax(const float (&wt)[n], float & max_val, int & max_expert) {
@@ -117,9 +111,6 @@ __device__ __forceinline__ void topk_moe_lane_argmax(const float (&wt)[n], float
     max_val    = v[0];
     max_expert = threadIdx.x + e[0] * WARP_SIZE;
 }
-
-
-
 
 static __device__ __forceinline__ void topk_moe_quantize_block(const ggml_cuda_topk_moe_quant & q, const int qb) {
     constexpr int per_block = TOPK_MOE_ROWS_PER_BLOCK*WARP_SIZE;
@@ -248,6 +239,9 @@ __global__ void topk_moe_cuda(const float *         logits,
             const int expert = i + threadIdx.x;
             selection_wt[i / WARP_SIZE] =
                 (n_experts % WARP_SIZE == 0 || expert < n_experts) ? wt[i / WARP_SIZE] + bias[expert] : -INFINITY;
+            if (__isnanf(selection_wt[i / WARP_SIZE])) {
+                selection_wt[i / WARP_SIZE] = -FLT_MAX;
+            }
         }
     }
 
@@ -301,8 +295,6 @@ __global__ void topk_moe_cuda(const float *         logits,
             if constexpr (n_experts % WARP_SIZE == 0 && experts_per_thread > 1 &&
                           (experts_per_thread & (experts_per_thread - 1)) == 0) {
 
-
-
                 topk_moe_lane_argmax<experts_per_thread>(wt, max_val, max_expert);
             } else {
 #pragma unroll
@@ -331,7 +323,6 @@ __global__ void topk_moe_cuda(const float *         logits,
         }
 
         if ((k & (WARP_SIZE - 1)) == threadIdx.x) {
-
 
             if (k < WARP_SIZE) {
                 output_weights[0] = max_val;
