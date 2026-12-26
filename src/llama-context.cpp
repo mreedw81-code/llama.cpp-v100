@@ -310,6 +310,7 @@ llama_context::llama_context(
 
     cparams.ctx_type          = params.ctx_type;
     cparams.n_swa_mtp         = params.n_swa_mtp;
+    cparams.mtp_hidden_transport = params.mtp_hidden_transport;
     cparams.rope_scaling_type = params.rope_scaling_type;
     cparams.pooling_type      = params.pooling_type;
 
@@ -676,7 +677,8 @@ llama_context::llama_context(
 
 
 
-        if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && model.h_nextn_sink_ok) {
+        if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && model.h_nextn_sink_ok &&
+            cparams.mtp_hidden_transport != LLAMA_MTP_HIDDEN_TRANSPORT_HOST) {
             if (params.ctx_other == nullptr || params.n_h_sink_rows == 0) {
                 throw std::runtime_error("MTP context requires the target context and the h sink layout (ctx_other, n_h_sink_rows)");
             }
@@ -5829,6 +5831,7 @@ llama_context_params llama_context_default_params() {
         /*.sampler                     =*/ nullptr,
         /*.n_sampler                   =*/ 0,
         /*.ctx_other                   =*/ nullptr,
+        /*.mtp_hidden_transport        =*/ LLAMA_MTP_HIDDEN_TRANSPORT_HOST,
     };
 
     return result;

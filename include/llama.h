@@ -227,6 +227,13 @@ extern "C" {
         LLAMA_CONTEXT_TYPE_MTP     = 1,
     };
 
+    // Where an MTP draft context reads its nextn hidden state from.
+    enum llama_mtp_hidden_transport {
+        LLAMA_MTP_HIDDEN_TRANSPORT_HOST   = 0, // draft reads nextn h from host embeddings (default)
+        LLAMA_MTP_HIDDEN_TRANSPORT_DEVICE = 1, // draft reads nextn h directly from the target's device sink
+        LLAMA_MTP_HIDDEN_TRANSPORT_AUTO   = 2, // device when the sink is available, otherwise host
+    };
+
     // TODO: simplify (https://github.com/ggml-org/llama.cpp/pull/9294#pullrequestreview-2286561979)
     typedef struct llama_token_data {
         llama_token id; // token id
@@ -434,6 +441,9 @@ extern "C" {
         // a source/target/parent context
         // can be utilized in various ways, for example by sharing results or llama_memory between 2 contexts
         struct llama_context * ctx_other;
+
+        // MTP draft context: where the nextn hidden state is read from [EXPERIMENTAL]
+        enum llama_mtp_hidden_transport mtp_hidden_transport;
     };
 
     struct llama_model_tensor_override {

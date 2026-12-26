@@ -154,3 +154,6 @@ a.out.*
 
 AGENTS.local.md
 .pi/SYSTEM.md
+
+# Raw experiment evidence: archived outside git, digest committed instead
+artifacts-mmq-sass/

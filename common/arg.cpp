@@ -4421,6 +4421,21 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_TYPE"));
     add_opt(common_arg(
+        {"--mtp-hidden-transport"}, "{host,device,auto}",
+        "MTP draft: where the nextn hidden state is read from (default: host) [EXPERIMENTAL]",
+        [](common_params & params, const std::string & value) {
+            if (value == "host") {
+                params.speculative.mtp_hidden_transport = 0;
+            } else if (value == "device") {
+                params.speculative.mtp_hidden_transport = 1;
+            } else if (value == "auto") {
+                params.speculative.mtp_hidden_transport = 2;
+            } else {
+                throw std::invalid_argument("unknown --mtp-hidden-transport value: " + value + " (expected: host, device, auto)");
+            }
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_MTP_HIDDEN_TRANSPORT"));
+    add_opt(common_arg(
         {"--spec-ngram-mod-n-min"}, "N",
         string_format("minimum number of ngram tokens to use for ngram-based speculative decoding (default: %d)", params.speculative.ngram_mod.n_min),
         [](common_params & params, int value) {

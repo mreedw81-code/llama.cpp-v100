@@ -84,6 +84,7 @@ struct llama_cparams {
 
     llama_context * ctx_other;
 
+    enum llama_mtp_hidden_transport mtp_hidden_transport = LLAMA_MTP_HIDDEN_TRANSPORT_HOST;
 
     const llama_model * model_tgt = nullptr;
 };

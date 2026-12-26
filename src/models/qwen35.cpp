@@ -3,6 +3,7 @@
 #include "llama-memory-recurrent.h"
 
 void llama_model_qwen35::load_arch_hparams(llama_model_loader & ml) {
+    h_nextn_sink_ok = true;
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,       hparams.f_norm_rms_eps);
     ml.get_key_or_arr(LLM_KV_ROPE_DIMENSION_SECTIONS,    hparams.rope_sections, 4, true);
 
@@ -726,9 +727,25 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llama_model & model, const llm_gr
     }
     cb(tok_embd, "mtp_tok_embd", il);
 
-    inp->h = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, hparams.n_embd, n_tokens);
-    ggml_set_input(inp->h);
-    ggml_set_name(inp->h, "mtp_h_input");
+    if (params.t_embd_h_src != nullptr && params.h_src_cols != nullptr) {
+        // Device-native hidden-state transport: read h rows directly from the
+        // target's device sink tensor, avoiding host-mediated copies.
+        // Both the sink tensor and its source column map must be present; the
+        // column map is gated independently in the graph-param assembly, so
+        // fall back to the host path if it is absent (avoids null-pointer
+        // arithmetic on params.h_src_cols + token_offset in release builds).
+        GGML_ASSERT(params.t_embd_h_src->type == GGML_TYPE_F32);
+        GGML_ASSERT(params.t_embd_h_src->ne[0] == (int64_t) hparams.n_embd);
+        inp->h_cols     = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
+        inp->h_cols_src = params.h_src_cols + token_offset;
+        ggml_set_input(inp->h_cols);
+        inp->h = ggml_get_rows(ctx0, params.t_embd_h_src, inp->h_cols);
+        ggml_set_name(inp->h, "mtp_h_input");
+    } else {
+        inp->h = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, hparams.n_embd, n_tokens);
+        ggml_set_input(inp->h);
+        ggml_set_name(inp->h, "mtp_h_input");
+    }
 
     ggml_tensor * h_embd = inp->h;
 

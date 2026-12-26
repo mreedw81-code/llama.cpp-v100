@@ -386,6 +386,9 @@ struct common_params_speculative {
     // used by Simple, MTP, Eagle3, etc. - all methods that require some kind of draft model
     common_params_speculative_draft draft;
 
+    // MTP draft nextn h transport: 0 = host (default), 1 = device, 2 = auto
+    int mtp_hidden_transport = 0;
+
     common_params_speculative_ngram_mod ngram_mod;
     common_params_speculative_ngram_map ngram_simple;
     common_params_speculative_ngram_map ngram_map_k;
