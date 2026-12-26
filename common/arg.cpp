@@ -26,6 +26,7 @@
 #include <cinttypes>
 #include <climits>
 #include <cmath>
+#include <cstdlib>
 #include <cstdarg>
 #include <filesystem>
 #include <fstream>
@@ -722,6 +723,45 @@ void common_models_handler_apply(common_models_handler & handler, common_params 
     for (const auto & task : tasks) {
         if (task.on_done) {
             task.on_done();
+        }
+    }
+
+    if (!params.speculative.draft.mparams.path.empty()) {
+        const std::string & path_draft = params.speculative.draft.mparams.path;
+
+        std::vector<enum common_speculative_type> requested;
+        for (const enum common_speculative_type type : params.speculative.types) {
+            switch (type) {
+                case COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE:
+                case COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3:
+                case COMMON_SPECULATIVE_TYPE_DRAFT_MTP:
+                case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH:
+                case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:
+                    requested.push_back(type);
+                    break;
+                default:
+                    break;
+            }
+        }
+
+        if (requested.empty()) {
+            throw std::invalid_argument(string_format(
+                "error: the draft model '%s' is given, but no speculative type drafts with it\n"
+                "  (--spec-type %s would load the draft into the memory plan and never draft with it)\n"
+                "  use --spec-type draft-mtp or the type this draft was made for, or drop --spec-draft-model\n",
+                path_draft.c_str(), common_speculative_type_name_str(params.speculative.types).c_str()));
+        }
+
+        const auto declared = common_speculative_types_from_gguf(path_draft);
+        for (const enum common_speculative_type type : declared) {
+            if (std::find(requested.begin(), requested.end(), type) == requested.end()) {
+                throw std::invalid_argument(string_format(
+                    "error: the draft model '%s' is a '%s' draft, which --spec-type %s does not include\n"
+                    "  add --spec-type %s, or drop --spec-draft-model\n",
+                    path_draft.c_str(), common_speculative_type_to_str(type).c_str(),
+                    common_speculative_type_name_str(params.speculative.types).c_str(),
+                    common_speculative_type_to_str(type).c_str()));
+            }
         }
     }
 }
@@ -1684,6 +1724,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         string_format("logical maximum batch size (default: %d)", params.n_batch),
         [](common_params & params, int value) {
             params.n_batch = value;
+            params.batch_size_explicit = true;
         }
     ).set_env("LLAMA_ARG_BATCH"));
     add_opt(common_arg(
@@ -1691,6 +1732,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         string_format("physical maximum batch size (default: %d)", params.n_ubatch),
         [](common_params & params, int value) {
             params.n_ubatch = value;
+            params.ubatch_size_explicit = true;
         }
     ).set_env("LLAMA_ARG_UBATCH"));
     add_opt(common_arg(
@@ -2833,6 +2875,40 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ));
     add_opt(common_arg(
+        {"--expert-host-gib"}, "N",
+        "budget of the host tier of the expert weights, in GiB: the complement of the device memory\n"
+        "slots may use this much of the NUMA node memory. What does not fit stays in the pack file\n"
+        "(the disk tier) and is read from it on demand. Default: no limit.\n"
+        "Needs the routing profile (--expert-profile): the coldest experts are the ones that go to the file.\n",
+        [](common_params & params, const std::string & value) {
+            params.expert_host_gib = std::stof(value);
+            ggml_expert_store_set_budgets(
+                params.expert_host_gib < 0 ? -1 : (int64_t) (params.expert_host_gib * 1024.0 * 1024.0 * 1024.0),
+                ggml_expert_store_disk_budget());
+        }
+    ));
+    add_opt(common_arg(
+        {"--expert-disk-gib"}, "N",
+        "size of the disk tier of the expert weights, in GiB: this many bytes of the coldest experts\n"
+        "stay in the pack file and are read from it on demand. Default: only what does not fit the host.\n"
+        "0 means no disk tier at all. Needs the routing profile (--expert-profile).\n",
+        [](common_params & params, const std::string & value) {
+            params.expert_disk_gib = std::stof(value);
+            ggml_expert_store_set_budgets(
+                ggml_expert_store_host_budget(),
+                params.expert_disk_gib < 0 ? -1 : (int64_t) (params.expert_disk_gib * 1024.0 * 1024.0 * 1024.0));
+        }
+    ));
+    add_opt(common_arg(
+        {"--expert-disk-dir"}, "PATH",
+        "directory of the pack file of the disk tier of the expert weights (default: the directory of\n"
+        "the model file). The pack is written on the first load and reused after that.\n",
+        [](common_params & params, const std::string & value) {
+            params.expert_disk_dir = value;
+            ggml_expert_store_set_disk_dir(params.expert_disk_dir.c_str());
+        }
+    ));
+    add_opt(common_arg(
         {"--dump-expert-routing"}, "FILE",
         "write the observed per-layer per-expert routing counts and launch counts to this file\n"
         "when the model unloads; the file has the same format as --expert-profile, so one run profiles the next.\n"
@@ -2884,21 +2960,29 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_N_GPU_LAYERS"));
     add_opt(common_arg(
-        {"-sm", "--split-mode"}, "{none,layer,row,tensor}",
+        {"-sm", "--split-mode"}, "{none,layer,row,tensor,group}",
         "how to split the model across multiple GPUs, one of:\n"
         "- none: use one GPU only\n"
         "- layer (default): split layers and KV across GPUs (pipelined)\n"
         "- row: split weight across GPUs by rows (parallelized)\n"
-        "- tensor: split weights and KV across GPUs (parallelized, EXPERIMENTAL)",
+        "- tensor: one tensor-parallel group\n"
+        "- group: use groups of devices",
         [](common_params & params, const std::string & value) {
             if (value == "none") {
                 params.split_mode = LLAMA_SPLIT_MODE_NONE;
+                params.base_item = {};
             } else if (value == "layer") {
                 params.split_mode = LLAMA_SPLIT_MODE_LAYER;
+                params.base_item = {};
             } else if (value == "row") {
                 params.split_mode = LLAMA_SPLIT_MODE_ROW;
+                params.base_item = {};
             } else if (value == "tensor") {
                 params.split_mode = LLAMA_SPLIT_MODE_TENSOR;
+                params.base_item = {0};
+            } else if (value == "group") {
+                params.split_mode = LLAMA_SPLIT_MODE_TENSOR;
+                params.base_item = {unsigned(params.group_width[0]), unsigned(params.group_width[1])};
             } else {
                 throw std::invalid_argument("invalid value");
             }
@@ -2907,6 +2991,24 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             }
         }
     ).set_env("LLAMA_ARG_SPLIT_MODE"));
+    add_opt(common_arg(
+        {"--device-groups"}, "W0,W1",
+        "device counts in device order",
+        [](common_params & params, const std::string & value) {
+            static const std::regex widths("([1-9][0-9]*),([1-9][0-9]*)");
+            std::smatch match;
+            if (!std::regex_match(value, match, widths)) {
+                throw std::invalid_argument("expected two positive device counts: W0,W1");
+            }
+            const int first = std::stoi(match[1].str());
+            const int second = std::stoi(match[2].str());
+            params.group_width[0] = first;
+            params.group_width[1] = second;
+            if (params.base_item.size() == 2) {
+                params.base_item = {unsigned(first), unsigned(second)};
+            }
+        }
+    ));
     add_opt(common_arg(
         {"-ts", "--tensor-split"}, "N0,N1,N2,...",
         "fraction of the model to offload to each GPU, comma-separated list of proportions, e.g. 3,1",
@@ -4253,6 +4355,24 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_LOOKUP, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_N_MAX"));
     add_opt(common_arg(
+        {"--spec-lookup-chain"}, "K",
+        "try up to K total draft tokens using a history match anchored at the first MTP token (0-15, default: 0; enables adaptive MTP for draft maxima 1-6; no synthetic acceptance)",
+        [](common_params & params, int value) {
+            if (value < 0 || value > common_params_speculative::lookup_chain_max) {
+                throw std::invalid_argument("--spec-lookup-chain expects 0 through 15");
+            }
+            params.speculative.lookup_chain = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--spec-lookup-chain-min-match"}, "M",
+        "minimum matching suffix for MTP lookup (3-16, default: 12)",
+        [](common_params & params, int value) {
+            if (value < 3 || value > 16) { throw std::invalid_argument("expected suffix length 3 through 16"); }
+            params.speculative.lookup_chain_min_match = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--spec-draft-n-min"}, "N",
         string_format("minimum number of draft tokens to use for speculative decoding (default: %d)", params.speculative.draft.n_min),
         [](common_params & params, int value) {
@@ -4279,6 +4399,46 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.speculative.draft.n_ubatch = value;
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_UBATCH"));
+    add_opt(common_arg(
+        {"--cpu-mtp"},
+        "run the native MTP block on the CPU (its weights and its KV go to host memory); the trunk embedding / output"
+        " head stay on the device (default: off)",
+        [](common_params & params) {
+            params.cpu_mtp = true;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_CPU_MTP"));
+    add_opt(common_arg(
+        {"--cpu-mtp-context"}, "N",
+        string_format("attention window of the MTP draft head with --cpu-mtp (default: %d; it caps the draft KV,"
+            " the CPU draft cost per step scales with it)", 2048),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.cpu_mtp_context = value;
+            if (value > 0) {
+                params.speculative.draft.window = value;
+            }
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_CPU_MTP_CONTEXT"));
+    add_opt(common_arg(
+        {"--mtp-draft-vocab"}, "MODE",
+        "compact MTP draft vocabulary: 'auto' (default) keeps the full output head unless the draft device has "
+        "room for the lossless Chinese+English subset, 'full' always keeps the full head, 'bilingual' always "
+        "materializes the compact subset\n"
+        "(env: LLAMA_MTP_DRAFT_VOCAB)",
+        [](common_params &, const std::string & value) {
+            if (value != "auto" && value != "full" && value != "bilingual") {
+                throw std::invalid_argument("--mtp-draft-vocab must be auto, full or bilingual");
+            }
+
+#if defined(_WIN32)
+            _putenv_s("LLAMA_MTP_DRAFT_VOCAB", value.c_str());
+#else
+            setenv("LLAMA_MTP_DRAFT_VOCAB", value.c_str(), 1);
+#endif
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_MTP_DRAFT_VOCAB"));
     add_opt(common_arg(
         {"--spec-synth-len"}, "L",
         "target mean synthetic acceptance length, including the target token (benchmarking only)",

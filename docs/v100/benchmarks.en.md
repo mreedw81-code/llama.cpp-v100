@@ -4,9 +4,98 @@
 
 This page collects the measured data of every release at the time it was released, newest first. The numbers are recorded as they appeared in the detail pages, READMEs and changelog of the time, nothing changed or added; the text keeps only test conditions, methodology and results. The note under each table gives the test date, build/version, machine and methodology (thinking on or off, temperature and sampling parameters); when a release's table is identical to that of the following release (not re-measured at the time, only carried over), it is not repeated, and a single sentence says it is the same as in that release's section and was not re-measured. The "Performance at a glance" section of the home page uses the current release's numbers. Speeds measured under different methodologies (temperature 0, thinking off vs. thinking on + the model card's sampling parameters) cannot be compared directly.
 
-Releases: [2.0.1.1](#2011) · [2.0.1](#201) · [2.0.0](#200) · [1.1.1](#111) · [1.1.0](#110) · [1.0.9](#109) · [1.0.8](#108) · [1.0.7](#107) · [1.0.6](#106) · [1.0.5](#105) · [1.0.4](#104) · [1.0.3](#103) · [1.0.2](#102) · [1.0.1](#101) · [1.0.0](#100) · [Appendix: launch parameters of the 1.1.1 era](#appendix-launch-parameters-of-the-111-era)
+Releases: [2.0.3.1](#2031) · [2.0.3](#203) · [2.0.2](#202) · [2.0.1.3](#2013) · [2.0.1.2](#2012) · [2.0.1.1](#2011) · [2.0.1](#201) · [2.0.0](#200) · [1.1.1](#111) · [1.1.0](#110) · [1.0.9](#109) · [1.0.8](#108) · [1.0.7](#107) · [1.0.6](#106) · [1.0.5](#105) · [1.0.4](#104) · [1.0.3](#103) · [1.0.2](#102) · [1.0.1](#101) · [1.0.0](#100) · [Appendix: launch parameters of the 1.1.1 era](#appendix-launch-parameters-of-the-111-era)
 
 ---
+
+## 2.0.3.1
+
+Stability and build-fix patch on top of 2.0.3; inference paths and numerical behaviour are unchanged, and the full tables carry over from the 2.0.3 section below.
+
+- **AC922 6 × V100-16GB same-caliber re-verification (2026-12-08, speculative + multimodal attached, tok/s, prefill / decode)**:
+  - **Qwen4-35B-A3B**: short-prompt rewrite `1251.23 / 327.32`, code generation `248.62 / 157.24`, prose writing `497.85 / 135.55`, 200K long context `10567.38 / 100.37` (all within the 2.0.3 noise band, zero regression);
+  - **Qwen3.8-Flash-Next**: short-prompt rewrite `828.05 / 245.50`, code generation `191.73 / 147.82`, prose writing `357.25 / 89.96`, 200K long context `9149.62 / 79.21` (all within the 2.0.3 noise band, zero regression).
+
+---
+
+## 2.0.3
+
+### Test conditions
+
+- **Machines and GPUs**: AC922 = IBM POWER9 AC922, dual socket, 96 GB RAM, 6 × Tesla V100-SXM2-16GB, two 3+3 groups (GPU–CPU NVLink2); x86 = X86-1 (x86_64, 8 × V100-SXM2-32GB, 6 cards in two 3+3 groups for the measurement, PCIe 3.0; borrowed-machine reference, not conclusive).
+- **Speculation setup**: Qwen3.8-Flash-Next = MTP-6 + bounded lookup 15 (`--spec-draft-n-max 6 --spec-lookup-chain 15`); Qwen4-35B-A3B = embedded MTP-3 (`--spec-draft-n-max 3`, no external draft); Qwen3.8-27B = DFlash2 (`--spec-draft-n-max 7`).
+- **Common methodology**: `-sm group --device-groups 3,3` for the two MoE lines, `-sm tensor --tensor-split 1,1,1,1,1,1` for 27B; `-c 262144` (`-c 204800` for short prompts), `-b/-ub 4096` (2048 for 27B), `-ctk q8_0 -ctv q8_0`, `-fa on -np 1`, temperature 0, thinking off, **each model with its own `--mmproj`**; median of 3 shots per serve, whole-machine exclusive.
+- **Four scenarios**: short-prompt rewrite `edit1` (683 tokens) / code generation `code1` (58) / prose writing `prose2` (126) / 200K long-context continuation (200K run from a 256K boot).
+
+### Table 1: AC922 authoritative (6 × V100-16GB, speculative + multimodal attached, tok/s, prefill / decode)
+
+| Scenario | Qwen4-35B-A3B | Qwen3.8-Flash-Next | Qwen3.8-27B |
+|---|---:|---:|---:|
+| Short-prompt rewrite `edit1` | **1278.98 / 326.12** | **832.91 / 244.88** | **2113.415 / 410.234** |
+| Code generation `code1` | **250.95 / 156.70** | **189.34 / 147.24** | **393.116 / 303.697** |
+| Prose writing `prose2` | **516.12 / 135.88** | **360.88 / 88.16** | **729.297 / 136.705** |
+| 200K long-context continuation | **10559.50 / 101.62** | **9122.90 / 79.56** | **2244.202 / 260.318** |
+
+<sub>Source: Qwen4 / Qwen3.8-Flash-Next measurement; Qwen3.8-27B measurement (Q8_0 caliber). Short-prompt prefill is the end-to-end latency of one short request; 200K long prefill is the comparable throughput metric.</sub>
+
+### Table 2: x86 reference (X86-1, 6 × V100-32GB, speculative + multimodal attached, tok/s, prefill / decode)
+
+| Scenario | Qwen4-35B-A3B | Qwen3.8-Flash-Next |
+|---|---:|---:|
+| Short-prompt rewrite `edit1` | **1070.47 / 506.86** | **845.74 / 377.23** |
+| Code generation `code1` | **193.85 / 137.13** | **167.89 / 164.09** |
+| Prose writing `prose2` | **441.29 / 113.33** | **354.83 / 110.14** |
+| 200K long-context continuation | **10598.58 / 88.46** | **8965.98 / 89.57** |
+
+<sub>Borrowed-machine reference measurement; not conclusive and not a substitute for AC922; both columns use MTP-6 + bounded lookup 15. Source: Qwen3.8-Flash-Next measurement; Qwen4-35B-A3B measurement.</sub>
+
+---
+
+## 2.0.2
+
+This page did not exist in the 2.0.2 release: that version folded its measured tables into the README performance matrix (Table 1 | Qwen3.8-Flash-Next + MTP-3 full-platform 200K matrix, Table 2 | Qwen3.8-27B + DFlash2 zero-regression gate) and archived the 2.0.1.2 README and changelog under `docs/v100/archive/v2.0.1.2/`. The original text is in git tag `v100-2.0.2`.
+
+## 2.0.1.3
+
+### Conditions
+
+- **Caliber**: 2 × V100-16GB (same CPU socket), context 262144, the 200K standard code corpus, temperature 0 (greedy), thinking off (server `--reasoning off` + `enable_thinking:false` in the request), one server per block with the median of 3 consecutive shots, requests with `cache_prompt=false` (a full prefill every shot), natural stop (max_tokens 1024); one IBM AC922 standard test machine, measured exclusively with no parallel jobs.
+- **Self-comparison baseline**: the no-speculation path identical to 2.0.1.2, measured in the same window (untouched in this release; its resource plan verified item by item unchanged); at block 8192, 2.0.1.2 did not recommend MTP, so no-speculation was the old form.
+- **Tolerance bands** (measured in-window): prefill 1.86% / decode 1.715% — no conclusion within the band, a real difference beyond it, decisive beyond twice the band.
+- **MTP parameters**: `--spec-draft-n-max 3`, `--spec-draft-window 32768`, `--spec-draft-ubatch 256`, `--spec-draft-sampling greedy`.
+- **Correctness gate**: release-level verdicts add a temperature-0 word-for-word gate (byte-for-byte comparison of the content_sha of outputs under the same configuration); the 27B results are in Table F.
+
+### Table E: MTP-3 speculation at the three block sizes (2048 / 4096 / 8192)
+
+| Block | Decode: no speculation → MTP-3 | Decode gain | Prefill: no speculation → MTP-3 (tok/s) | Draft acceptance rate |
+|---|---|---|---:|---:|
+| 2048 | 38.2 → 56.2 t/s (26.16 → 17.80 ms/token) | **+47%** | 1332 → 1283 (−3.7%) | 0.666 |
+| 4096 | 37.4 → 55.8 t/s (26.73 → 17.92 ms/token) | **+49%** | 2440 → 2255 (−7.6%) | 0.701 |
+| 8192 | 34.3 → 50.0 t/s (29.10 → 20.02 ms/token) | **+46%** | 2940 → 2884 (−1.9%) | 0.705 |
+
+<sub>Test data: measured 2026-11-09 on the 2.0.1.3 release build, IBM AC922 + Tesla V100-SXM2-16GB; Qwen3.8-Flash-Next is UD-Q4_K_XL + MTP draft with the expert routing profile; temperature 0, thinking off, 200K tokens of real code, one server per block with the median of 3 consecutive shots. Decode tok/s is converted from ms/token and gains are computed from the values shown. The methodology differs from the 2.0.1.2 published figures (thinking mode + vision module + official sampling), so the two cannot be compared directly. Full details: [2.0.1.3 release notes](moe-2.0.1.3.en.md).</sub>
+
+- **MTP at block 8192 works since this release** (the 2.0.1.2 guide said "not recommended at 8192"): boot, requests and the acceptance rate (0.705) all measured normal.
+- Robustness: the numbers are backed by two independent repeat measurements agreeing within ≤1.2% at all three blocks; 8192 no-speculation prefill holds 2916–2940 tok/s across three measurement windows (±0.8%).
+
+### Table F: no regression on the 27B dense model (Qwen3.8-27B + DFlash2)
+
+| Comparison | Prefill | Decode | Draft acceptance rate | Temperature-0 word-for-word gate |
+|---|---:|---:|---:|---|
+| Speculation base vs the highest point (2.0.1.3 vs 2.0.1.1) | −0.011% | +0.168% | 0 points (0.4810) | reproduced in all three runs |
+| Release candidate vs the highest point (three same-window A-B-B tasks) | +0.35% | −0.38% | 0 points | content_sha identical across 8 servers / 24 runs |
+
+<sub>Test data: measured 2026-11-09 on the 2.0.1.3 release build, IBM AC922 + Tesla V100-SXM2-16GB; Qwen3.8-27B Q8_0 + DFlash2 F16, temperature 0, thinking off; two-GPU steady-state reference 2011.8 tok/s / 7.775 ms/token. Both rows are inside the tolerance bands (prefill 1.86% / decode 1.715%); the final verdict is no regression. The closing A-anchoring task was blocked five times by false positives from the test environment's cleanliness check; same-window closure rests on the three tasks' ~45-minute adjacent window plus an on-site reproduction of the baseline-vs-highest-point −0.07%.</sub>
+
+### Table G: memory and VRAM usage (2 × V100-16GB, context 262144, planned values of the 200K measurement tasks)
+
+| Block | Speculation | VRAM (2 GPUs total / 32 GB) | Host memory |
+|---|---|---:|---:|
+| 2048 | MTP-3 | 25.5 GB | 59.2 GiB |
+| 4096 | MTP-3 | 26.5 GB | 60.9 GiB |
+| 8192 | MTP-3 | 29.0 GB | 64.2 GiB |
+
+<sub>Methodology: MTP draft window 32768, `--spec-draft-ubatch 256`; the VRAM column is the engine's planned value (from the fit plan), not a measured runtime peak; host memory is the planned total of the two GPUs' expert complement (locked pages), with system headroom and page cache additional. Without speculation the host memory drops by about 2.9 / 3.2 / 3.8 GiB (56.3 / 57.7 / 60.3 GiB).</sub>
 
 ## 2.0.1.2
 

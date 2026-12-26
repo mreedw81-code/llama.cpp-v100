@@ -17,8 +17,6 @@
 
 namespace gdn_chunk_sm70 {
 
-
-
 template <int HV_CT, int HK_CT>
 __global__ void __launch_bounds__(128, 1) tilelang_kkt_solve_kernel_kernel(half_t* __restrict__ a, const float* __restrict__ b, const int* __restrict__ chunk_indices, const int* __restrict__ cu_seqlens, const half_t* __restrict__ k, int num_chunks, int num_tokens, int real_batch_size, int Hv_rt, int Hk_rt) {
   const int Hv = HV_CT > 0 ? HV_CT : Hv_rt;
@@ -68,7 +66,6 @@ __global__ void __launch_bounds__(128, 1) tilelang_kkt_solve_kernel_kernel(half_
     condval_1 = 0;
   }
   seq_end_idx = condval_1;
-  int batch_idx_1 = batch_idx;
   int chunk_idx_1 = chunk_idx;
   int seq_start_idx_1 = seq_start_idx;
   int seq_end_idx_1 = seq_end_idx;

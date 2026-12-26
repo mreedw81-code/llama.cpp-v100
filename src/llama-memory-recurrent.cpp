@@ -1,3 +1,4 @@
+#include "llama-context.h"
 #include "llama-memory-recurrent.h"
 
 #include "ggml-backend.h"
@@ -9,6 +10,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cstring>
+#include <cstdlib>
 #include <limits>
 #include <map>
 #include <stdexcept>
@@ -52,7 +54,7 @@ llama_memory_recurrent::llama_memory_recurrent(
         if (it == ctx_map.end()) {
             ggml_init_params params = {
                 // r and s per layer, plus the separate PLE conv row where the model has one
-                /*.mem_size   =*/ size_t((hparams.ple_conv_state() > 0 ? 3u : 2u)*n_layer*ggml_tensor_overhead()),
+                /*.mem_size   =*/ size_t((hparams.ple_conv_state() > 0 ? 4u : 3u)*n_layer*ggml_tensor_overhead()),
                 /*.mem_buffer =*/ NULL,
                 /*.no_alloc   =*/ true,
             };
@@ -72,6 +74,38 @@ llama_memory_recurrent::llama_memory_recurrent(
 
     r_l.resize(n_layer);
     s_l.resize(n_layer);
+    log_l.resize(n_layer);
+
+    //
+
+    if ((model.arch == LLM_ARCH_QWEN4EXP) &&
+            n_seq_max == 1 && n_rs_seq == 15 && offload && type_s == GGML_TYPE_F32) {
+        for (int i = 0; i < n_layer; ++i) {
+            if (filter && !filter(i)) {
+                continue;
+            }
+            auto * dev = model.dev_layer(i);
+            auto * reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+            auto fn = reg ? reinterpret_cast<replay_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_cuda_gdn_replay_row")) : nullptr;
+            if (!fn && dev && ggml_backend_dev_is_meta(dev)) {
+                for (size_t r = 0; r < ggml_backend_meta_dev_n_devs(dev); ++r) {
+                    auto * simple = ggml_backend_meta_dev_simple_dev(dev, r);
+                    auto * sreg = simple ? ggml_backend_dev_backend_reg(simple) : nullptr;
+                    auto sfn = sreg ? reinterpret_cast<replay_fn>(ggml_backend_reg_get_proc_address(sreg, "ggml_cuda_gdn_replay_row")) : nullptr;
+                    if (!sfn || (fn && fn != sfn)) {
+                        fn = nullptr;
+                        break;
+                    }
+                    fn = sfn;
+                }
+            }
+            if (!fn || (replay && replay != fn)) {
+                replay = nullptr;
+                break;
+            }
+            replay = fn;
+        }
+    }
     p_l.resize(n_layer);
 
     for (int i = 0; i < n_layer; i++) {
@@ -100,11 +134,17 @@ llama_memory_recurrent::llama_memory_recurrent(
 
         const uint32_t n_rows = mem_size * (1 + n_rs_seq);
         ggml_tensor * r = ggml_new_tensor_2d(ctx, type_r, hparams.n_embd_r(), n_rows);
-        ggml_tensor * s = ggml_new_tensor_2d(ctx, type_s, hparams.n_embd_s(), n_rows);
+        ggml_tensor * s = ggml_new_tensor_2d(ctx, type_s, hparams.n_embd_s(), replay ? 2 * mem_size : n_rows);
         ggml_format_name(r, "cache_r_l%d", i);
         ggml_format_name(s, "cache_s_l%d", i);
         r_l[i] = r;
         s_l[i] = s;
+        if (replay) {
+            const int64_t width = hparams.ssm_d_state;
+            const int64_t heads = hparams.n_embd_s() / (width * width);
+            log_l[i] = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 16 * heads * (2 * width + 1));
+            ggml_format_name(log_l[i], "cache_gdn_l%d", i);
+        }
 
         // the PLE history needs its own row: Meta must mirror it while the delta-net conv state next door stays split
         if (hparams.ple_conv_state() > 0 && hparams.is_ple(i)) {
@@ -151,6 +191,7 @@ void llama_memory_recurrent::clear(bool data) {
         cells[i].seq_id.clear();
         cells[i].src = -1;
         cells[i].tail = -1;
+        cells[i].rs_max = 0;
     }
 
     head = 0;
@@ -197,7 +238,6 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
         if (tail_id >= 0) {
             auto & cell = cells[tail_id];
 
-            // partial rollback via per-token snapshot index (bounded by n_rs_seq)
             if (0 < p0 && p0 <= cell.pos && p1 > cell.pos) {
                 // a cell shared by several sequences cannot move back for only one of them
                 if (cell.seq_id.size() > 1) {
@@ -211,8 +251,27 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
                 const llama_pos rollback = cell.pos - (p0 - 1);
                 // pending rollback is single-use
                 const bool pending = rs_idx[seq_id] != 0;
-                if (!pending && rollback >= 1 && rollback <= (llama_pos) n_rs_seq) {
-                    set_rs_idx(seq_id, (uint32_t) rollback);
+                if (!pending && rollback >= 1 && rollback <= (llama_pos) cell.rs_max) {
+                    if (replay) {
+                        const int keep = (int) cell.rs_max + 1 - rollback;
+                        const int width = hparams.ssm_d_state;
+                        const int heads = hparams.n_embd_s() / (width * width);
+                        for (size_t i = 0; i < log_l.size(); ++i) {
+                            if (log_l[i]) {
+
+                                auto * owner = get_owner();
+                                GGML_ASSERT(owner);
+                                owner->recurrent_replay(s_l[i], log_l[i], tail_id, size, width, heads, keep);
+                                owner->recurrent_replay(r_l[i], nullptr, tail_id, size, 0, 0, rollback);
+                                if (p_l[i]) {
+                                    owner->recurrent_replay(p_l[i], nullptr, tail_id, size, 0, 0, rollback);
+                                }
+                            }
+                        }
+                        cell.rs_max = 0;
+                    } else {
+                        set_rs_idx(seq_id, (uint32_t) rollback);
+                    }
                     cell.pos = p0 - 1;
                     return true;
                 }
@@ -434,7 +493,7 @@ void llama_memory_recurrent::set_rs_idx(llama_seq_id seq_id, uint32_t idx) {
 }
 
 void llama_memory_recurrent::collect_tensors(std::vector<std::pair<std::string, ggml_tensor *>> & out) const {
-    // r/s per layer, plus the separate PLE conv row where the model has one
+
     auto add = [&](const std::vector<ggml_tensor *> & ts) {
         for (ggml_tensor * t : ts) {
             if (t != nullptr) {
@@ -694,6 +753,7 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
                 __func__, last_pos, cell.pos, ubatch.seq_id[i][0], n_seq_tokens);
         }
         cell.pos = last_pos;
+        cell.rs_max = n_seq_tokens <= n_rs_seq + 1 ? n_seq_tokens - 1 : 0;
         cell.seq_id.clear();
         for (int32_t j = 0; j < ubatch.n_seq_id[i]; ++j) {
             const llama_seq_id seq_id = ubatch.seq_id[i][j];
@@ -1302,7 +1362,6 @@ void llama_memory_recurrent::state_clear(llama_seq_id seq_id, uint32_t cell_head
 
 //
 // llama_memory_recurrent_context
-//
 
 llama_memory_recurrent_context::llama_memory_recurrent_context(llama_memory_status status) : status(status) {}
 
@@ -1374,6 +1433,10 @@ ggml_tensor * llama_memory_recurrent_context::get_r_l(int32_t il) const {
 
 ggml_tensor * llama_memory_recurrent_context::get_s_l(int32_t il) const {
     return mem->s_l[il];
+}
+
+ggml_tensor * llama_memory_recurrent_context::get_log_l(int32_t il) const {
+    return mem->log_l[il];
 }
 
 ggml_tensor * llama_memory_recurrent_context::get_p_l(int32_t il) const {

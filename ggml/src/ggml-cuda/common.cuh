@@ -189,8 +189,6 @@ static int ggml_cuda_highest_compiled_arch(const int arch) {
 
 #define GGML_CUDA_MAX_STREAMS 8
 
-
-
 #define GGML_CUDA_MAX_SPLIT_TILES 64
 
 [[noreturn]]
@@ -205,7 +203,6 @@ void ggml_cuda_error(const char * stmt, const char * func, const char * file, in
     } while (0)
 
 #define CUDA_CHECK(err) CUDA_CHECK_GEN(err, cudaSuccess, cudaGetErrorString)
-
 
 #if CUDART_VERSION >= 12000 || defined(GGML_USE_MUSA)
     static const char * cublas_get_error_str(const cublasStatus_t err) {
@@ -413,7 +410,6 @@ static constexpr __device__ int ggml_cuda_get_max_cpy_bytes() {
 #endif // __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
 #endif // defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
 }
-
 
 [[noreturn]]
 static __device__ void no_device_code(
@@ -1200,19 +1196,31 @@ struct ggml_cuda_device_info {
 const ggml_cuda_device_info & ggml_cuda_info();
 
 void ggml_cuda_set_device(int device);
+bool ggml_backend_cuda_is_storage(ggml_backend_buffer_t buffer);
+bool ggml_backend_cuda_repack_blocks(const ggml_tensor * tensor);
+bool ggml_backend_cuda_assign_slot(const ggml_tensor * weight, int64_t local, ggml_backend_buffer_t * slab, size_t * offset, size_t * size);
+bool ggml_backend_cuda_host_block(const ggml_tensor * weight, int64_t local, void ** host_ptr, size_t * blob_bytes, size_t * stride_bytes);
+bool ggml_backend_cuda_bind_host(const ggml_tensor * weight, int64_t local, const ggml_tensor * source, int64_t source_local);
+bool ggml_backend_cuda_mark_tensors(const ggml_tensor * weight);
+void ggml_backend_cuda_set_aux_buffer(int device, void * base, size_t size, const void * owner);
+bool ggml_backend_cuda_reserve_buffers(ggml_backend_dev_t const * devs, size_t n_devs, bool decode,
+        ggml_backend_buffer_t const * buffers, const void * owner, uint64_t generation);
 int ggml_cuda_get_device();
-
-
-
 
 void ggml_cuda_memcpy_h2d_async(void * dst, const void * src, size_t size, cudaStream_t stream);
 
+void ggml_spare_slot(int device, void * base, size_t size);
+void ggml_cuda_reserve_arm(ggml_backend_dev_t dev);
+void ggml_cuda_reserve_disarm(ggml_backend_dev_t dev);
+
+void ggml_first_entry(ggml_backend_dev_t dev, bool decode, uint64_t entries);
+void ggml_right_section(struct ggml_backend_cuda_context & ctx);
+
+void ggml_cuda_expert_exchange_settle_pending(struct ggml_backend_cuda_context & ctx);
 
 struct ggml_backend_cuda_buffer_type_context {
     int device;
     std::string name;
-
-
 
     bool mapped_weights = false;
 };
@@ -1271,14 +1279,12 @@ struct ggml_cuda_pool_alloc {
     ggml_cuda_pool_alloc& operator=(ggml_cuda_pool_alloc &&) = delete;
 };
 
-
 // backend interface
 
 struct ggml_tensor_extra_gpu {
     void * data_device[GGML_CUDA_MAX_DEVICES]; // 1 pointer for each device for split tensors
     cudaEvent_t events[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS]; // events for synchronizing multiple GPUs
 };
-
 
 #if (defined(GGML_CUDA_USE_GRAPHS) || defined(GGML_HIP_GRAPHS)) || defined(GGML_MUSA_GRAPHS)
 #define USE_CUDA_GRAPH
@@ -1294,6 +1300,7 @@ struct ggml_cuda_graph {
             CUDA_CHECK(cudaGraphDestroy(graph));
         }
     }
+    std::shared_ptr<void> peer_window;
     cudaGraph_t graph = nullptr;
     cudaGraphExec_t instance = nullptr;
     size_t num_nodes = 0;
@@ -1302,9 +1309,6 @@ struct ggml_cuda_graph {
     bool warmup_complete = false;
     uint64_t uid = 0;
     int64_t last_used_time = 0;
-
-
-
 
     bool has_assist = false;
     ggml_backend_meta_assist_rank assist = {};
@@ -1315,6 +1319,7 @@ struct ggml_cuda_graph {
         size_t   node_src_nb[GGML_MAX_SRC][GGML_MAX_DIMS];
     };
     std::vector<node_properties> node_props;
+    std::vector<int> recurrent_binding_nodes;
 
     bool is_enabled() const {
         static const bool disable_cuda_graphs_due_to_env = (getenv("GGML_CUDA_DISABLE_GRAPHS") != nullptr);
@@ -1478,6 +1483,22 @@ struct ggml_backend_cuda_context {
     int device;
     std::string name;
     cudaEvent_t copy_event = nullptr;
+    struct relay_slot {
+        cudaEvent_t filled = nullptr, drained = nullptr;
+        int drain_device = -1;
+    };
+    std::mutex relay_submit;
+    void * relay_pages = nullptr;
+    relay_slot relay[2];
+    unsigned relay_next = 0;
+    cudaStream_t pipeline_peer_stream = nullptr;
+    struct pipeline_peer_slot {
+        void * data = nullptr;
+        size_t capacity = 0;
+        cudaEvent_t ready = nullptr;
+        cudaEvent_t done = nullptr;
+    };
+    std::vector<pipeline_peer_slot> pipeline_peer_slots;
 
     cudaStream_t streams[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
     cublasHandle_t cublas_handles[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
@@ -1486,36 +1507,17 @@ struct ggml_backend_cuda_context {
 
     int curr_stream_no = 0;
 
-
-
     int q8_skinny_idle_scans = 0;
-
-
-
 
     unsigned int * tile_counters = nullptr;
 
-
-
     bool capture_external = false;
-
 
     bool graph_uncached   = false;
 
-
-
     bool expert_maintain_external = false;
 
-
-
     const struct ggml_backend_meta_assist_rank * assist = nullptr;
-
-
-
-
-
-
-
 
     struct expert_lut_entry {
         int16_t *       dev     = nullptr;
@@ -1525,9 +1527,6 @@ struct ggml_backend_cuda_context {
         int             n_local = 0;
     };
     std::unordered_map<uint64_t, expert_lut_entry> expert_luts;
-
-
-
 
     const struct ggml_tensor * moe_reduce_local_slots = nullptr;
 
@@ -1626,11 +1625,11 @@ struct ggml_backend_cuda_context {
     // pool
     std::unique_ptr<ggml_cuda_pool> pools[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS];
 
-    static std::unique_ptr<ggml_cuda_pool> new_pool_for_device(int device, int stream_no);
+    static std::unique_ptr<ggml_cuda_pool> new_pool_for_device(ggml_backend_cuda_context & ctx, int device, int stream_no);
 
     ggml_cuda_pool & pool(int device) {
         if (pools[device][curr_stream_no] == nullptr) {
-            pools[device][curr_stream_no] = new_pool_for_device(device, curr_stream_no);
+            pools[device][curr_stream_no] = new_pool_for_device(*this, device, curr_stream_no);
         }
         return *pools[device][curr_stream_no];
     }
@@ -1640,21 +1639,11 @@ struct ggml_backend_cuda_context {
     }
 };
 
-
-
-
-
-
-
-
-
 struct ggml_cuda_expert_lut {
     const int16_t * map  = nullptr;
     const int16_t * host = nullptr;
     int             n    = 0;
 };
-
-
 
 static __device__ __forceinline__ int ggml_cuda_expert_local(const ggml_cuda_expert_lut & lut, const int id) {
     return (unsigned int) id < (unsigned int) lut.n ? (int) __ldg(lut.map + id) : -1;
@@ -1672,8 +1661,6 @@ struct ggml_cuda_mm_fusion_args_host {
     const ggml_tensor * shared_gate = nullptr;
     ggml_tensor * shared_dst = nullptr;
 
-
-
     const ggml_tensor * mm_id = nullptr;
 };
 struct ggml_cuda_mm_fusion_args_device {
@@ -1688,9 +1675,6 @@ struct ggml_cuda_mm_fusion_args_device {
     const void * shared_gate = nullptr;
     float * shared_dst = nullptr;
     uint32_t shared_stride_col_dst = 0;
-
-
-
 
     const char * const * expert_ptrs = nullptr;
     const char * const * expert_ptrs_gate = nullptr;
@@ -1821,10 +1805,6 @@ static __inline__ void ggml_cuda_kernel_launch(Kernel kernel, const ggml_cuda_ke
     CUDA_CHECK(cudaGetLastError());
 }
 
-
-
-
-
 static inline int64_t ggml_cuda_mul_mat_id_n_expert_density(const ggml_tensor * dst) {
     if (ggml_mul_mat_id_is_expert_parallel(dst)) {
         const int32_t n_expert_total = ggml_mul_mat_id_get_n_expert_total(dst);
@@ -1834,3 +1814,9 @@ static inline int64_t ggml_cuda_mul_mat_id_n_expert_density(const ggml_tensor * 
     }
     return dst->src[0]->ne[2];
 }
+
+#if defined(__NVCC__) && defined(USE_CUDA_GRAPH)
+void ggml_peer_capture(ggml_cuda_graph *g,int device);
+void ggml_peer_capture_end();
+void ggml_peer_launch(ggml_cuda_graph *g,int device);
+#endif

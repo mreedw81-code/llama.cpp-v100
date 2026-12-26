@@ -11,7 +11,8 @@ This page explains how to run Qwen3.8-Flash-Next on V100: supported configuratio
 ## Overview
 
 - **Model**: for its structure and capabilities see the official model card [Qwen/Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next) (native context 262144, with a vision encoder); this project only tested text input.
-- **Multiple GPUs and host memory**: runs on multiple GPUs with `--split-mode tensor`; whatever does not fit in VRAM is automatically placed in host memory and is still computed on the GPU, with no need for `--n-cpu-moe` / `-ot`. The fewer the GPUs, the more host memory is needed (see "[Host memory, VRAM and startup](#host-memory-vram-and-startup)").
+- **Multiple GPUs and host memory**: runs in multi-GPU group mode with `-sm group --device-groups W0,W1` (**do not use `--split-mode tensor` / `--tensor-split`** — that is the 27B form); whatever does not fit in VRAM is automatically placed in host memory and is still computed on the GPU, with no need for `--n-cpu-moe` / `-ot`. The fewer the GPUs, the more host memory is needed (see "[Host memory, VRAM and startup](#host-memory-vram-and-startup)").
+- **Hard preconditions for group mode**: at least **4 physical GPUs**, **at least 2 per group**, and the **widths must sum to the GPU count**; auto-detection (omitting `--device-groups`) additionally requires **no direct link between the two groups**. When they are not met, the model does not enable the group layout (it still starts, but the group layout stays inactive); **for 2 GPUs, `--split-mode tensor --tensor-split` is recommended**. The published numbers are the **6-GPU `3,3`** caliber (2 / 4 / 8 GPUs were not re-measured in 2.0.3). **Explicit widths skip the topology check** — they only verify "at least 2 per group and widths sum to the GPU count", and do NOT verify whether the two groups have a direct link; only omitting the widths (auto-detection) requires no direct link. So 4 GPUs `2,2` / 8 GPUs `4,4` must be written from the **real group widths**: a wrong width is not rejected, but it groups across a direct link and the published numbers do not hold.
 - **Expert routing profile**: `--expert-profile` keeps frequently used experts in VRAM first, which is faster (see "[Expert routing profile](#expert-routing-profile)").
 - **MTP speculative decoding**: `--spec-type draft-mtp` drafts with the model's own MTP layer to raise decode speed; the output is decided by the main model.
 
@@ -19,16 +20,16 @@ This page explains how to run Qwen3.8-Flash-Next on V100: supported configuratio
 
 ## Measured results
 
-Current release 2.0.1.2, IBM AC922 standard test machine, context 262144, real code, a fresh server for each prompt size:
+2.0.3 four-scenario measurements (Qwen3.8-Flash-Next, speculative MTP-6 + bounded lookup 15, `--mmproj` attached, tok/s, prefill / decode):
 
-| Configuration | ~200K tokens: prefill / decode (tok/s) | ~16K tokens: prefill / decode (tok/s) | Methodology |
-|---|---|---|---|
-| 6 × V100-16GB (command A, with the draft switched to shared-Q8_0) | 3402 / 122.5 | 2805 / 140.5 | temperature 0, thinking off (measured on 2.0.1.1, not re-measured in this release) |
-| 2 × V100-16GB, same CPU socket (command C, block 2048) | 1155.5 / 43.6 | 1084.6 / 42.7 | thinking mode + the model card's recommended sampling parameters + vision module + MTP-3 |
+| Platform | Short-prompt rewrite `edit1` | Code generation `code1` | Prose writing `prose2` | 200K long-context continuation |
+|---|---|---|---|---|
+| **AC922** (IBM POWER9, 6 × V100-16GB, two 3+3 groups) | **832.91 / 244.88** | **189.34 / 147.24** | **360.88 / 88.16** | **9122.90 / 79.56** |
+| **x86_64** (X86-1, 6 × V100-32GB, two 3+3 groups; borrowed-machine reference) | **845.74 / 377.23** | **167.89 / 164.09** | **354.83 / 110.14** | **8965.98 / 89.57** |
 
-- The two rows use different methodologies, so their speeds cannot be compared directly.
-- With block 4096 on 2 GPUs (`-b 4096 -ub 4096`), ~200K tokens prefill at 2151.7 tok/s and decode at 41.5 tok/s: faster prefill, slightly slower decode.
-- Test conditions, the same-session comparison with a similar project and all data from previous releases are in [Benchmark history](benchmarks.en.md#2012).
+- Methodology: `-sm group --device-groups 3,3`, `-c 262144` (`-c 204800` for short prompts), `-b/-ub 4096`, `-ctk q8_0 -ctv q8_0`, `-fa on -np 1`, temperature 0, thinking off, `mmproj-F16` attached; median of repeated runs per cell.
+- Ledger source: AC922 measurement; x86 measurement.
+- **2 / 4 / 8 GPUs were not re-measured in 2.0.3**; the published numbers are the **6-GPU `3,3`** caliber. The historical 2.0.1.2 numbers (~200K tokens prefill 3402 / decode 122.5, etc.) are in [Benchmark history](benchmarks.en.md#2012).
 
 ---
 
@@ -84,11 +85,12 @@ Commands A–C run the programs built from source directly; for Docker, see comm
 ```bash
 CUDA_VISIBLE_DEVICES=0,1,2,3,4,5 numactl --membind=0,8 ./build/bin/llama-server \
   -m ./models/UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf -ngl 999 \
-  --split-mode tensor \
-  -c 262144 -np 1 -fa on -ctk q8_0 -ctv q8_0 -b 2048 -ub 2048 --jinja \
+  -sm group --device-groups 3,3 \
+  -c 262144 -b 4096 -ub 4096 -np 1 -fa on -ctk q8_0 -ctv q8_0 --jinja --reasoning off \
   --expert-profile ./models/flash-next-profile.txt \
   --model-draft ./models/MTP/mtp-Qwen3.8-Flash-Next-shared-Q4_K_M.gguf \
-  --spec-type draft-mtp --spec-draft-n-max 3 --spec-draft-ubatch 256 --spec-draft-sampling greedy \
+  --spec-type draft-mtp --spec-draft-n-max 6 --spec-lookup-chain 15 \
+  --mmproj ./models/mmproj-F16.gguf \
   --host 127.0.0.1 --port 8080 --metrics
 ```
 
@@ -101,7 +103,7 @@ Command A without `numactl --membind=0,8` and with `CUDA_VISIBLE_DEVICES=0,1,2,3
 
 ### C. 2 × 16 GB GPUs (AC922), two GPUs on the same CPU socket
 
-2 GPUs are available since 2.0.1.1; this command is recommended since 2.0.1.2 (the configuration measured in this release).
+2 GPUs are available since 2.0.1.1; this command is recommended since 2.0.1.2 (the configuration measured in this release). **Measured (ac922-1, tiny)**: explicit `1,1` widths **do start**, but they **do not meet the group-layout eligibility (at least 4 physical GPUs, at least 2 per group), so the group-layout enabled line never appears in the log**; **omitting the widths fails auto-detection** (it reports that the two groups cannot each have 2 GPUs; exit code 1). **For 2 GPUs, tensor parallelism is recommended** (the command below).
 
 ```bash
 CUDA_VISIBLE_DEVICES=0,1 numactl --membind=0,8 ./build/bin/llama-server \
@@ -130,6 +132,50 @@ CUDA_VISIBLE_DEVICES=0,1 numactl --membind=0,8 ./build/bin/llama-server \
 
 ---
 
+## Qwen4-35B-A3B (UD-Q4_K_XL + embedded MTP)
+
+Qwen4 is in the same architecture family as Qwen3.8-Flash-Next and uses the same split mode (`-sm group --device-groups W0,W1`), but its **weights carry an embedded MTP tail, so no external draft is needed**: the command writes only `--spec-type draft-mtp --spec-draft-n-max 3`, never `--model-draft`.
+
+### Model download
+
+| Role | File | Size | ModelScope | Hugging Face |
+|---|---|---|---|---|
+| Target model (2 shards) | `UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf` | 24,719,106,144 B | [unsloth/Qwen4-35B-A3B-GGUF](https://modelscope.cn/models/unsloth/Qwen4-35B-A3B-GGUF) (pinned revision `0cf55b45d14d0748b18b60b317acef3f8acf6091`) | [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) (the same files as ModelScope, identical LFS sha256) |
+| Target model (shard 2) | `UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf` | 11,520,258,240 B | Same as above | Same as above |
+| Vision module (optional) | `mmproj-BF16.gguf` | 902,822,144 B | Same as above | Same as above |
+
+- Put both shards in one directory and pass shard 1 to `-m`; the **weights carry an embedded MTP, so no external draft is needed**.
+- **The HF side is the same files as ModelScope** (`unsloth/Qwen4-35B-A3B-GGUF`'s `UD-Q4_K_XL` two shards and `mmproj-BF16.gguf`, with LFS sha256 identical to the measurements on this page).
+
+```bash
+# ModelScope (preferred in mainland China)
+base=https://modelscope.cn/models/unsloth/Qwen4-35B-A3B-GGUF/resolve/0cf55b45d14d0748b18b60b317acef3f8acf6091
+mkdir -p models/UD-Q4_K_XL
+for f in UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-0000{1,2}-of-00002.gguf mmproj-BF16.gguf; do
+  wget -c -O models/$f $base/$f
+done
+# Hugging Face (overseas, the same files as ModelScope)
+# base=https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main
+```
+
+### A. 6 × 16 GB GPUs (AC922), context 262144
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1,2,3,4,5 numactl --membind=0,8 ./build/bin/llama-server \
+  -m ./models/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf -ngl 999 \
+  -sm group --device-groups 3,3 \
+  -c 262144 -b 4096 -ub 4096 -np 1 -fa on -ctk q8_0 -ctv q8_0 --jinja --reasoning off \
+  --spec-type draft-mtp --spec-draft-n-max 3 \
+  --mmproj ./models/mmproj-BF16.gguf \
+  --host 127.0.0.1 --port 8080 --metrics
+```
+
+- Do **not** use `--split-mode tensor` / `--tensor-split` with Qwen4 (that is the 27B form and voids the published numbers, or prevents startup); do **not** add `-fit off` (the model fails to load in this MoE family's expert-parallel mode); do **not** remove `--spec-…` (decode slows noticeably without speculation).
+- On x86, drop the `numactl` part; `--device-groups` gives the card counts of each group in program-visible device order (6 GPUs: `3,3`; a 5-GPU 2+3 split: `2,3`).
+- The four-scenario numbers are in the [main README](../../README.en.md) and [Benchmark history](benchmarks.en.md).
+
+---
+
 ## MTP draft window
 
 Available since 2.0.0. `--spec-draft-window N` (environment variable `LLAMA_ARG_SPEC_DRAFT_WINDOW`): the MTP draft only attends to the most recent N positions. The default is `32768`, `0` means all positions, and a negative value is rejected as an invalid argument at startup.
@@ -147,7 +193,7 @@ llama-server ... --spec-type draft-mtp -md <draft file> --spec-draft-window 8192
 
 ## --fit-mmproj
 
-New in 2.0.1. `--fit-mmproj on|off` (environment variable `LLAMA_ARG_FIT_MMPROJ`, default `on`): whether to leave VRAM for the multimodal projector (mmproj) when `--fit` plans VRAM automatically; with `off`, you have to leave it yourself with `--fit-target`. Under tensor parallelism (`--split-mode tensor`, all commands on this page) this parameter has no effect.
+New in 2.0.1. `--fit-mmproj on|off` (environment variable `LLAMA_ARG_FIT_MMPROJ`, default `on`): whether to leave VRAM for the multimodal projector (mmproj) when `--fit` plans VRAM automatically; with `off`, you have to leave it yourself with `--fit-target`. Under tensor parallelism (all commands on the 27B detail page) this parameter has no effect.
 
 ---
 
@@ -191,7 +237,7 @@ Getting a profile:
 
 Build as on the [27B page](27b.en.md#build); the profile script also needs `llama-perplexity`: `cmake --build build -j --target llama-server llama-quantize llama-perplexity`.
 
-Usage of the Docker image `ghcr.io/1115714829/llama.cpp-v100:2.0.1.1` is on the [27B page, Docker section](27b.en.md#docker); Qwen3.8-Flash-Next has not been measured under Docker. `--ulimit memlock=-1` is required and the host needs enough host memory; put the profile file in the mounted model directory. The image has no `llama-perplexity`, so making a profile from a calibration text has to happen in a source build; `--dump-expert-routing` works inside the container.
+Usage of the Docker image `ghcr.io/1115714829/llama.cpp-v100:2.0.3.1` is on the [27B page, Docker section](27b.en.md#docker); Qwen3.8-Flash-Next has not been measured under Docker. `--ulimit memlock=-1` is required and the host needs enough host memory; put the profile file in the mounted model directory. The image has no `llama-perplexity`, so making a profile from a calibration text has to happen in a source build; `--dump-expert-routing` works inside the container.
 
 - **D. Docker, 6 × V100-16GB, AC922 (podman)**: prepare podman and CDI as in command C on the 27B page, put the arguments of this page's command A from `-m` onward after the image name, change the model and profile paths to `/models/...`, and drop `--host 127.0.0.1`.
 - **E. Docker, 4 × V100-32GB, x86**: the same, following command D on the 27B page (`--gpus all`, no `LLAMA_NUMA_MEMBIND`).

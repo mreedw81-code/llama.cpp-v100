@@ -288,19 +288,17 @@ void ggml_cuda_mul_mat_q(
     ggml_cuda_pool_alloc<int32_t> expert_bounds(ctx.pool(), ne02 + 1);
     ggml_cuda_pool_alloc<int32_t> expert_fill(ctx.pool(), ne02);
 
+    const int ntj = ggml_cuda_mmid_tile_spec_count((int) ne02, (int) ne12, (int) n_expert_used, J_best);
+    ggml_cuda_pool_alloc<ggml_cuda_mm_id_tile_spec> tile_spec(ctx.pool(), ntj);
+    ggml_cuda_pool_alloc<int32_t> tile_spec_cursor(ctx.pool(), 1);
+
     // gate/up activations are broadcast across experts (ne11 == 1): quantize each token once and
     // scatter to its slots. ids_src1 then holds the inverse map (token slot -> compact row).
-    // Expert parallelism skips the ids of other devices, so the compact maps are sparse: the
-    // inverse map marks the entries of the other devices with -1, which the scatter quantizer
-    // skips (they are not part of any expert's compact range either).
-    // the expert map of the node: which routed id is which local expert of the weight (an expert
-    // store view addresses its weights from the view start, so the ids stay view-local numbers)
+
     const ggml_cuda_expert_lut lut = ggml_cuda_mul_mat_id_lut(ctx, dst);
     ggml_cuda_expert_table ex_table;
     if (ggml_cuda_expert_table_get(src0, &ex_table)) {
         if (ex_table.uniform && expert_ptrs == nullptr) {
-
-
 
             src0_d = ex_table.plain_base;
             s02    = (int64_t) ex_table.plain_pitch / ts_src0;
@@ -331,6 +329,12 @@ void ggml_cuda_mul_mat_q(
         ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data, ids_src1.get(), ids_dst.get(),
             expert_bounds.get(), expert_fill.get(), ne02, ne12, n_expert_used, ne11, si1, sis1, /*write_inverse =*/ dedup_bcast,
             lut, stream);
+        CUDA_CHECK(cudaGetLastError());
+
+        CUDA_CHECK(cudaMemsetAsync(tile_spec.get(), 0, ntj*sizeof(ggml_cuda_mm_id_tile_spec), stream));
+        CUDA_CHECK(cudaMemsetAsync(tile_spec_cursor.get(), 0, sizeof(int32_t), stream));
+        ggml_cuda_mmid_build_tile_spec(expert_bounds.get(), tile_spec.get(), tile_spec_cursor.get(),
+            (int) ne02, J_best, stream);
         CUDA_CHECK(cudaGetLastError());
     }
 
@@ -375,23 +379,19 @@ void ggml_cuda_mul_mat_q(
                                          ne11 * ne10_padded * sizeof(block_q8_1) / (QK8_1 * sizeof(int));
     const int64_t s13 = ne12*s12;
 
-    // Each expert only sees ne12*n_expert_used/n_experts tokens on average.
-    // On RDNA3, RDNA4 and Volta it is faster to pick the tile size against this value instead of ne12:
-    // Volta has no int8 tensor cores, so padding a tile to J columns costs real dp4a time.
     int64_t ncols_opt = ne12;
     if (GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc) || cc == GGML_CUDA_CC_VOLTA) {
         const int64_t n_experts = ggml_cuda_mul_mat_id_n_expert_density(dst);
         ncols_opt = (ne12*n_expert_used + n_experts - 1) / n_experts;
     }
 
-    // Note that ne02 is used instead of ne12 because the number of y channels determines the z dimension of the CUDA grid.
     const mmq_args args = {
-        src0_d, src0->type, (const int *) src1_q8_1.get(), ids_dst.get(), expert_bounds.get(), dst_d,
+        src0_d, src0->type, (const int *) src1_q8_1.get(), ids_dst.get(), tile_spec.get(), dst_d,
         src1_scale.ptr,
         ne00, ne01, ne_get_rows, s01, ne_get_rows, s1,
-        ne02, ne02, s02, s12, s2,
+        ne02, 1, s02, s12, s2,
         ne03, ne13, s03, s13, s3,
-        ne12, ncols_opt, expert_ptrs, J_best};
+        ne12, ncols_opt, expert_ptrs, J_best, ntj};
 
     ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
 }
@@ -447,6 +447,14 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
         }
     }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    GGML_UNUSED(cc);
+#ifdef GGML_CUDA_FORCE_MMQ
+    return true;
+#else
+    return n_experts > 0 || ne11 < MMQ_DP4A_MAX_BATCH_SIZE;
+#endif
+#else
     if (turing_mma_available(cc)) {
         return true;
     }
@@ -462,15 +470,6 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
 #endif //GGML_CUDA_FORCE_MMQ
 
     if (GGML_CUDA_CC_IS_NVIDIA(cc)) {
-
-
-
-
-
-
-
-
-
 
         if (cc == GGML_CUDA_CC_VOLTA && n_experts > 0) {
             return true;
@@ -539,4 +538,5 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
     }
 
     return (!GGML_CUDA_CC_IS_CDNA(cc)) || ne11 < MMQ_DP4A_MAX_BATCH_SIZE;
+#endif
 }

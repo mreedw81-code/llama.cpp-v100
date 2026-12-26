@@ -5,13 +5,14 @@
 #include "gguf.h"
 #include "llama.h"
 
+#include "../ggml/src/ggml-backend-impl.h"
+
 #include <algorithm>
 #include <cinttypes>
 #include <climits>
 #include <cstdarg>
 #include <cstring>
 #include <vector>
-#include <sstream>
 
 struct llama_logger_state {
     ggml_log_callback log_callback = llama_log_callback_default;
@@ -19,6 +20,92 @@ struct llama_logger_state {
 };
 
 static llama_logger_state g_logger_state;
+
+#include "llama-context.h"
+#include "llama-model.h"
+#include "llama-memory-hybrid-idx.h"
+#include <set>
+
+bool llama_current_index::impl::inner_row(entry_index & p, bool local_view) {
+        if (current_record.size() != devices.size()) return false;
+        const auto & candidates = local_view || !p.observed ? p.weights : p.open_part;
+        if (candidates.empty()) {
+            if (local_view) {
+                for (auto b : p.item_handles) if (!mark_item(b, false)) return false;
+                p.observed = true;
+            } 
+            return true;
+        }
+        if (local_view) p.open_part.clear();
+        std::vector<std::vector<ggml_tensor *>> by_rank(devices.size());
+        for (const auto & piece : candidates) {
+            if (local_view && !check_item(piece.tensor)) continue;
+            if (piece.rank < devices.size()) by_rank[piece.rank].push_back(piece.tensor);
+        }
+        std::vector<bool> pending(devices.size(), false);
+        size_t changed = 0;
+        bool ok = true;
+        if (run_batch && wait_item) {
+            std::vector<ggml_tensor *> unpacked_tmp;
+            for (size_t r = 0; ok && r < devices.size(); ++r) {
+                if (by_rank[r].empty()) continue;
+                pending[r] = true;
+                size_t r_changed = 0;
+                size_t r_unpacked = 0;
+                if (local_view) unpacked_tmp.resize(by_rank[r].size());
+                if (!run_batch(by_rank[r].data(), by_rank[r].size(), current_record[r],
+                        local_view, !local_view && p.observed, &r_changed,
+                        local_view ? unpacked_tmp.data() : nullptr, local_view ? &r_unpacked : nullptr)) {
+                    ok = false;
+                    break;
+                }
+                changed += r_changed;
+                if (local_view) {
+                    for (size_t k = 0; k < r_unpacked; ++k) {
+                        p.open_part.push_back({unpacked_tmp[k], r});
+                    }
+                }
+            }
+            for (size_t r = 0; r < devices.size(); ++r) {
+                if (pending[r] && !wait_item(devices[r])) ok = false;
+            }
+        } else {
+            const auto transform = local_view ? first_fn : second_fn;
+            for (size_t r = 0; ok && r < devices.size(); ++r) {
+                const auto scratch = current_record[r];
+                for (ggml_tensor * t : by_rank[r]) {
+                    pending[r] = true;
+                    if (!transform(t, scratch) || (local_view && check_item(t)) ||
+                            (!local_view && p.observed && !check_item(t))) {
+                        ok = false;
+                        break;
+                    }
+                    if (local_view) p.open_part.push_back({t, r});
+                    if (local_view || check_item(t)) ++changed;
+                }
+            }
+            for (size_t i = 0; i < pending.size(); ++i) {
+                if (pending[i] && current_record[i] && !transform(nullptr, current_record[i])) ok = false;
+            }
+        }
+        if (!ok) return false;
+        if (local_view) {
+            for (auto b : p.item_handles) if (!mark_item(b, false)) return false;
+            p.observed = true;
+        }
+        return true;
+    }
+llama_current_index::impl::~impl() {
+        ggml_backend_meta_set_across_relay(true);
+        task_control.reset();
+
+        if (entry_list[0].ctx) entry_list[0].ctx->detach_h_nextn_mirror();
+
+        entry_list[1].ctx.reset();
+        entry_list[1].model.reset();
+        entry_list[0].ctx.reset();
+        entry_list[0].model.reset();
+    }
 
 void llama_prefetch_rows(const ggml_tensor * tensor, const int32_t * rows, size_t n_rows) {
     if (!tensor || !tensor->data || !tensor->buffer || !ggml_backend_buffer_is_host(tensor->buffer) || n_rows == 0) {
@@ -92,6 +179,12 @@ void llama_log_callback_default(ggml_log_level level, const char * text, void * 
 void llama_clear_tensor_data(ggml_tensor * t, size_t offset, size_t size) {
     static const std::vector<uint8_t> zeros(1024*1024, 0);
 
+    ggml_backend_buffer_t buf = t->view_src ? t->view_src->buffer : t->buffer;
+    if (buf != nullptr && buf->iface.memset_tensor != nullptr) {
+        ggml_backend_tensor_memset(t, 0, offset, size);
+        return;
+    }
+
     // not all backend buffers implement ggml_backend_tensor_memset(), so write zeros instead
     // TODO: make this a generic fallback in `ggml_backend_tensor_memset` when `set_tensor` is available
     for (size_t ofs = 0; ofs < size; ofs += zeros.size()) {
@@ -149,7 +242,7 @@ std::string llama_format_tensor_shape(const struct ggml_tensor * t) {
     return buf;
 }
 
-static std::string gguf_data_to_str(enum gguf_type type, const void * data, int i) {
+static std::string gguf_data_to_str(enum gguf_type type, const void * data, size_t i) {
     switch (type) {
         case GGUF_TYPE_UINT8:   return std::to_string(((const uint8_t  *)data)[i]);
         case GGUF_TYPE_INT8:    return std::to_string(((const int8_t   *)data)[i]);
@@ -166,7 +259,7 @@ static std::string gguf_data_to_str(enum gguf_type type, const void * data, int 
     }
 }
 
-std::string gguf_kv_to_str(const struct gguf_context * ctx_gguf, int i) {
+std::string gguf_kv_to_str(const struct gguf_context * ctx_gguf, int i, size_t max_len) {
     const enum gguf_type type = gguf_get_kv_type(ctx_gguf, i);
 
     switch (type) {
@@ -175,28 +268,38 @@ std::string gguf_kv_to_str(const struct gguf_context * ctx_gguf, int i) {
         case GGUF_TYPE_ARRAY:
             {
                 const enum gguf_type arr_type = gguf_get_arr_type(ctx_gguf, i);
-                int arr_n = gguf_get_arr_n(ctx_gguf, i);
+                const size_t arr_n = gguf_get_arr_n(ctx_gguf, i);
                 const void * data = arr_type == GGUF_TYPE_STRING ? nullptr : gguf_get_arr_data(ctx_gguf, i);
-                std::stringstream ss;
-                ss << "[";
-                for (int j = 0; j < arr_n; j++) {
-                    if (arr_type == GGUF_TYPE_STRING) {
-                        std::string val = gguf_get_arr_str(ctx_gguf, i, j);
-                        // escape quotes
-                        replace_all(val, "\\", "\\\\");
-                        replace_all(val, "\"", "\\\"");
-                        ss << '"' << val << '"';
-                    } else if (arr_type == GGUF_TYPE_ARRAY) {
-                        ss << "???";
-                    } else {
-                        ss << gguf_data_to_str(arr_type, data, j);
+                std::string res = "[";
+                size_t j = 0;
+                for (; j < arr_n && res.size() <= max_len; j++) {
+                    if (j > 0) {
+                        res += ", ";
                     }
-                    if (j < arr_n - 1) {
-                        ss << ", ";
+                    if (arr_type == GGUF_TYPE_STRING) {
+                        const char * s = gguf_get_arr_str(ctx_gguf, i, j);
+                        const size_t need = res.size() + 2 * strlen(s) + 2;
+                        if (res.capacity() < need) {
+                            res.reserve(std::max(need, 2 * res.capacity()));
+                        }
+                        res += '"';
+                        for (; *s; s++) {
+                            if (*s == '\\' || *s == '"') {
+                                res += '\\';
+                            }
+                            res += *s;
+                        }
+                        res += '"';
+                    } else if (arr_type == GGUF_TYPE_ARRAY) {
+                        res += "???";
+                    } else {
+                        res += gguf_data_to_str(arr_type, data, j);
                     }
                 }
-                ss << "]";
-                return ss.str();
+                if (j == arr_n) {
+                    res += "]";
+                }
+                return res;
             }
         default:
             return gguf_data_to_str(type, gguf_get_val_data(ctx_gguf, i), 0);

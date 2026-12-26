@@ -158,6 +158,7 @@ extern "C" {
         LLAMA_FTYPE_MOSTLY_NVFP4         = 39, // except 1d tensors
         LLAMA_FTYPE_MOSTLY_Q1_0          = 40, // except 1d tensors
         LLAMA_FTYPE_MOSTLY_Q2_0          = 41, // except 1d tensors
+        LLAMA_FTYPE_MOSTLY_F8_E4M3       = 42,  
 
         LLAMA_FTYPE_GUESSED = 1024, // not specified in the model file
     };
@@ -202,6 +203,7 @@ extern "C" {
         LLAMA_SPLIT_MODE_LAYER  = 1, // split layers and KV across GPUs
         LLAMA_SPLIT_MODE_ROW    = 2, // split layers and KV across GPUs, use tensor parallelism if supported
         LLAMA_SPLIT_MODE_TENSOR = 3,
+        LLAMA_SPLIT_MODE_GROUP = 4,
     };
 
     enum llama_load_mode {
@@ -317,6 +319,12 @@ extern "C" {
         ggml_backend_buffer_type_t buft;
     };
 
+    struct llama_model_read_session;
+
+    LLAMA_API struct llama_model_read_session * llama_model_read_session_open(const char * path, enum llama_load_mode mode);
+    LLAMA_API struct gguf_context * llama_model_read_qualified_metadata(const char * path);
+    LLAMA_API void llama_model_read_session_free(struct llama_model_read_session * session);
+
     struct llama_model_params {
         // NULL-terminated list of devices to use for offloading (if NULL, all available devices are used)
         ggml_backend_dev_t * devices;
@@ -347,10 +355,8 @@ extern "C" {
         // override key-value pairs of the model meta data
         const struct llama_model_kv_override * kv_overrides;
 
-        // already loaded model to take the shared embeddings and lm head from, for a draft
-        // head that ships neither. must outlive the model being loaded
-        // from unsloth PR #142
         const struct llama_model * model_shared;
+        struct llama_model_read_session * read_session;
 
         // Keep the booleans together to avoid misalignment during copy-by-value.
         bool vocab_only;      // only load the vocabulary, no weights
@@ -359,8 +365,11 @@ extern "C" {
         bool no_host;         // bypass host buffer allowing extra buffers to be used
         bool no_alloc;        // only load metadata and simulate memory allocations
         bool load_mtp;        // whether to load MTP layers
-        bool no_expert_store; // keep the routed experts as plain device weights instead of the expert store (draft models: small and used every step)
-        bool ple_host_read;   // read the n-gram table from the model file row by row instead of holding it in pinned host memory: set by fit when the pinned host plan does not hold the table
+        bool mtp_host;         
+        bool no_expert_store;  
+        int32_t group_width[2];  
+        int32_t local_part;  
+        bool ple_host_read;    
     };
 
     struct llama_sampler_seq_config {
@@ -376,6 +385,7 @@ extern "C" {
         uint32_t n_ubatch;              // physical maximum batch size
         uint32_t n_seq_max;             // max number of sequences (i.e. distinct states for recurrent models)
         uint32_t n_rs_seq;              // number of recurrent-state snapshots per seq for rollback (0 = no rollback) [EXPERIMENTAL]
+        uint32_t n_mtp_qsa_rollback;     
         uint32_t n_outputs_max;         // max outputs in a ubatch (0 = n_batch)
         uint32_t n_outputs_max_per_seq; // max outputs per sequence (0 = n_outputs_max)
         int32_t  n_threads;             // number of threads to use for generation
@@ -395,8 +405,8 @@ extern "C" {
         float    yarn_beta_fast;   // YaRN low correction dim
         float    yarn_beta_slow;   // YaRN high correction dim
         uint32_t yarn_orig_ctx;    // YaRN original context size
-        uint32_t n_swa_mtp;        // SWA window of the MTP draft context, in tokens (0 = attend the whole context) [EXPERIMENTAL]
-        uint32_t n_h_sink_rows;    // MTP draft context: extra nextn h sink columns on top of n_batch: second batch group + pending/step rows (0 = no sink) [EXPERIMENTAL]
+        uint32_t n_swa_mtp;         
+        uint32_t n_h_sink_rows;     
         float    defrag_thold;     // [DEPRECATED] defragment the KV cache if holes/size > thold, <= 0 disabled (default)
 
         ggml_backend_sched_eval_callback cb_eval;
@@ -414,6 +424,7 @@ extern "C" {
         void *              abort_callback_data;
 
         // Keep the booleans together and at the end of the struct to avoid misalignment during copy-by-value.
+        bool mtp_auto_ubatch;  
         bool embeddings;  // if true, extract embeddings (together with logits, except for a pooling type other than NONE)
         bool offload_kqv; // offload the KQV ops (including the KV cache) to GPU
         bool no_perf;     // measure performance timings
@@ -1155,23 +1166,10 @@ extern "C" {
     // returns NULL for invalid ids.
     LLAMA_API float * llama_get_logits_ith(struct llama_context * ctx, int32_t i);
 
-    // Top-k logits output. With k > 0 the k largest logits of every output row are copied back with
-    // their token ids, and with a single sequence (n_seq_max == 1) a batch with several outputs (e.g. a
-    // speculative verification) no longer copies its full logits: only llama_get_logits_topk_ith is valid
-    // for its rows. A batch with a single output, and every batch of a context with several sequences,
-    // still gets its full logits as well. The output is per context: with several sequences k is the
-    // largest one any of them needs, and 0 does not remove the top-k rows the graph already outputs. When the vocab is split over several devices (tensor
-    // parallelism) every shard selects its own k candidates, so a row holds k * n_shards candidates in
-    // no particular order, a superset of its top k. 0 disables it.
     LLAMA_API void llama_set_logits_topk(struct llama_context * ctx, int32_t k);
 
-    // Reserve the compute buffers now if a setting changed the graph (e.g. llama_set_logits_topk), instead of on
-    // the next decode. Lets an application size device memory before loading other models (e.g. a multimodal
-    // projector) on the same devices.
     LLAMA_API void llama_reserve(struct llama_context * ctx);
 
-    // Candidates of the output for the ith token (indexed like llama_get_logits_ith): returns their
-    // number and sets `ids` and `logits` to them, or returns 0 if the top-k output is not enabled.
     LLAMA_API int32_t llama_get_logits_topk_ith(
             struct llama_context * ctx,
                          int32_t   i,
@@ -1507,8 +1505,6 @@ extern "C" {
     /// seed == LLAMA_DEFAULT_SEED to use a random seed.
     LLAMA_API struct llama_sampler * llama_sampler_init_dist(uint32_t seed);
 
-    /// @details Draw a uniform random number in [0, 1) from the dist sampler's RNG.
-    /// Aborts if the sampler is not a dist sampler.
     LLAMA_API float llama_sampler_dist_draw_u(struct llama_sampler * smpl);
 
     /// @details Top-K sampling described in academic paper "The Curious Case of Neural Text Degeneration" https://arxiv.org/abs/1904.09751
@@ -1578,7 +1574,6 @@ extern "C" {
                                 size_t num_trigger_tokens),
         "use llama_sampler_init_grammar_lazy_patterns instead");
 
-
     /// @details Lazy grammar sampler, introduced in https://github.com/ggml-org/llama.cpp/pull/9639
     /// @param trigger_patterns A list of patterns that will trigger the grammar sampler. Pattern will be matched from the start of the generation output, and grammar sampler will be fed content starting from its first match group.
     /// @param trigger_tokens A list of tokens that will trigger the grammar sampler. Grammar sampler will be fed content starting from the trigger token included.
@@ -1590,7 +1585,6 @@ extern "C" {
                             size_t num_trigger_patterns,
                const llama_token * trigger_tokens,
                             size_t num_trigger_tokens);
-
 
     /// NOTE: Avoid using on the full vocabulary as searching for repeated tokens can become slow. For example, apply top-k or top-p sampling first.
     LLAMA_API struct llama_sampler * llama_sampler_init_penalties(

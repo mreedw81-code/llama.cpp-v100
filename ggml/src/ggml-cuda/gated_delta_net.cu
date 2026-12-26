@@ -4,14 +4,58 @@
 
 #include <cstdint>
 
-
-
-
-
-
-
-
 constexpr int gdn_cols_per_warp = 1;
+
+constexpr int gdn_log_records = 16;
+
+static __device__ __forceinline__ float gdn_apply_delta(float state, float key, float delta, float decay) {
+
+    return __fmaf_rn(decay, state, __fmul_rn(key, delta));
+}
+
+static __global__ void gdn_replay_scalar(
+        const float * initial, const float * log, float * output,
+        int width, int heads, int keep) {
+    const int index = blockIdx.x * blockDim.x + threadIdx.x;
+    if (index >= heads * width * width) {
+        return;
+    }
+    const int head = index / (width * width);
+    const int column = (index / width) % width;
+    const int row = index % width;
+    float state = initial[index];
+    for (int t = 0; t < keep; ++t) {
+        const float * record = log + ((int64_t) head * gdn_log_records + t) * (2 * width + 1);
+        state = gdn_apply_delta(state, record[row], record[width + column], record[2 * width]);
+    }
+    output[index] = state;
+}
+
+void ggml_cuda_gdn_replay_scalar(const float * initial, const float * log, float * output,
+        int width, int heads, int keep, cudaStream_t stream) {
+    GGML_ASSERT(width > 0 && heads > 0 && keep >= 1 && keep <= 16);
+    constexpr int threads = 256;
+    const int elements = heads * width * width;
+    gdn_replay_scalar<<<(elements + threads - 1) / threads, threads, 0, stream>>>(
+            initial, log, output, width, heads, keep);
+    CUDA_CHECK(cudaGetLastError());
+}
+template <int Rows, int Lanes>
+static __device__ __forceinline__ float gdn_update_scalar(
+        float (&state)[Rows], const float (&key)[Rows], float value, float beta, float decay) {
+    float dot = 0.0f;
+#pragma unroll
+    for (int r = 0; r < Rows; ++r) {
+        dot += state[r] * key[r];
+    }
+    const float projection = warp_reduce_sum<Lanes>(dot);
+    const float delta = (value - decay * projection) * beta;
+#pragma unroll
+    for (int r = 0; r < Rows; ++r) {
+        state[r] = gdn_apply_delta(state[r], key[r], delta, decay);
+    }
+    return delta;
+}
 
 template <int S_v, bool KDA, bool keep_rs_t, bool Prologue, int cols_per_warp = gdn_cols_per_warp>
 __global__ void __launch_bounds__((ggml_cuda_get_physical_warp_size() < S_v ? ggml_cuda_get_physical_warp_size() : S_v) * 4, 2)
@@ -40,7 +84,7 @@ gated_delta_net_cuda(const float * q,
                                      float         scale,
                                      int64_t       state_slot_stride,
                                      int           K,
-                                     const ggml_cuda_gdn_prologue pro) {
+                                     const ggml_cuda_gdn_prologue pro, float * log, bool compact) {
     const uint32_t h_idx    = blockIdx.x;
     const uint32_t sequence = blockIdx.y;
 
@@ -109,48 +153,110 @@ gated_delta_net_cuda(const float * q,
         }
 
         if constexpr (Prologue) {
-
-            float q_ss = 0.0f;
-            float k_ss = 0.0f;
+            if (pro.standalone_rms_order) {
+                float q_ss = 0.0f;
+                float k_ss = 0.0f;
+                if constexpr (lanes_per_col == 32 && rows_per_lane <= 8) {
+                    float qw[8] = {}, kw[8] = {};
 #pragma unroll
-            for (int r = 0; r < rows_per_lane; r++) {
-                q_ss += q_reg[r] * q_reg[r];
-                k_ss += k_reg[r] * k_reg[r];
-            }
-
-
-            q_ss = warp_reduce_sum<lanes_per_col>(q_ss);
-            k_ss = warp_reduce_sum<lanes_per_col>(k_ss);
-
-            const float q_norm = rsqrtf(q_ss / S_v + pro.eps_q);
-            const float k_norm = rsqrtf(k_ss / S_v + pro.eps_k);
+                    for (int r = 0; r < rows_per_lane; r++) {
+                        qw[r] = warp_reduce_sum<32>(__fmul_rn(q_reg[r], q_reg[r]));
+                        kw[r] = warp_reduce_sum<32>(__fmul_rn(k_reg[r], k_reg[r]));
+                    }
+                    q_ss = __fadd_rn(__fadd_rn(__fadd_rn(qw[0], qw[4]), __fadd_rn(qw[2], qw[6])),
+                                     __fadd_rn(__fadd_rn(qw[1], qw[5]), __fadd_rn(qw[3], qw[7])));
+                    k_ss = __fadd_rn(__fadd_rn(__fadd_rn(kw[0], kw[4]), __fadd_rn(kw[2], kw[6])),
+                                     __fadd_rn(__fadd_rn(kw[1], kw[5]), __fadd_rn(kw[3], kw[7])));
+                } else {
 #pragma unroll
-            for (int r = 0; r < rows_per_lane; r++) {
-                q_reg[r] = q_reg[r] * q_norm * pro.scale_q;
-                k_reg[r] = k_reg[r] * k_norm * pro.scale_k;
+                    for (int r = 0; r < rows_per_lane; r++) {
+                        q_ss += q_reg[r] * q_reg[r];
+                        k_ss += k_reg[r] * k_reg[r];
+                    }
+                    q_ss = warp_reduce_sum<lanes_per_col>(q_ss);
+                    k_ss = warp_reduce_sum<lanes_per_col>(k_ss);
+                }
+
+                const float q_norm = rsqrtf(__fadd_rn(q_ss / S_v, pro.eps_q));
+                const float k_norm = rsqrtf(__fadd_rn(k_ss / S_v, pro.eps_k));
+#pragma unroll
+                for (int r = 0; r < rows_per_lane; r++) {
+                    q_reg[r] = __fmul_rn(pro.scale_q, __fmul_rn(q_norm, q_reg[r]));
+                    k_reg[r] = __fmul_rn(pro.scale_k, __fmul_rn(k_norm, k_reg[r]));
+                }
+            } else {
+                float q_ss = 0.0f;
+                float k_ss = 0.0f;
+#pragma unroll
+                for (int r = 0; r < rows_per_lane; r++) {
+                    q_ss += q_reg[r] * q_reg[r];
+                    k_ss += k_reg[r] * k_reg[r];
+                }
+
+                q_ss = warp_reduce_sum<lanes_per_col>(q_ss);
+                k_ss = warp_reduce_sum<lanes_per_col>(k_ss);
+
+                const float q_norm = rsqrtf(q_ss / S_v + pro.eps_q);
+                const float k_norm = rsqrtf(k_ss / S_v + pro.eps_k);
+#pragma unroll
+                for (int r = 0; r < rows_per_lane; r++) {
+                    q_reg[r] = q_reg[r] * q_norm * pro.scale_q;
+                    k_reg[r] = k_reg[r] * k_norm * pro.scale_k;
+                }
             }
         }
 
         if constexpr (!KDA) {
             const float g_val = expf(*g_t);
 
-            // kv[col] = (S^T @ k)[col] = sum_i S[i][col] * k[i]
-            float kv_shard = 0.0f;
+            if (log == nullptr && !compact) {
+                // kv[col] = (S^T @ k)[col] = sum_i S[i][col] * k[i]
+                float kv_shard = 0.0f;
 #pragma unroll
-            for (int r = 0; r < rows_per_lane; r++) {
-                kv_shard += s_shard[r] * k_reg[r];
+                for (int r = 0; r < rows_per_lane; r++) {
+                    kv_shard += s_shard[r] * k_reg[r];
+                }
+                float kv_col = warp_reduce_sum<lanes_per_col>(kv_shard);
+
+                // delta[col] = (v[col] - g * kv[col]) * beta
+                float delta_col = (v_t[col] - g_val * kv_col) * beta_val;
+
+                // fused: S[i][col] = g * S[i][col] + k[i] * delta[col]
+                // attn[col] = (S^T @ q)[col] = sum_i S[i][col] * q[i]
+                float attn_partial = 0.0f;
+#pragma unroll
+                for (int r = 0; r < rows_per_lane; r++) {
+                    s_shard[r]  = g_val * s_shard[r] + k_reg[r] * delta_col;
+                    attn_partial += s_shard[r] * q_reg[r];
+                }
+
+                float attn_col = warp_reduce_sum<lanes_per_col>(attn_partial);
+
+                if (lane_in_col == 0) {
+                    attn_data[col] = attn_col * scale;
+                }
+            } else {
+            const float delta = gdn_update_scalar<rows_per_lane, lanes_per_col>(s_shard, k_reg, v_t[col], beta_val, g_val);
+            if (log != nullptr) {
+
+                float * record = log + ((int64_t) h_idx * gdn_log_records + (sequence * n_tokens + t)) * (2 * S_v + 1);
+                if (col == 0) {
+#pragma unroll
+                    for (int r = 0; r < rows_per_lane; ++r) {
+                        record[r * lanes_per_col + lane_in_col] = k_reg[r];
+                    }
+                    if (lane_in_col == 0) {
+                        record[2 * S_v] = g_val;
+                    }
+                }
+                if (lane_in_col == 0) {
+                    record[S_v + col] = delta;
+                }
             }
-            float kv_col = warp_reduce_sum<lanes_per_col>(kv_shard);
 
-            // delta[col] = (v[col] - g * kv[col]) * beta
-            float delta_col = (v_t[col] - g_val * kv_col) * beta_val;
-
-            // fused: S[i][col] = g * S[i][col] + k[i] * delta[col]
-            // attn[col] = (S^T @ q)[col] = sum_i S[i][col] * q[i]
             float attn_partial = 0.0f;
 #pragma unroll
             for (int r = 0; r < rows_per_lane; r++) {
-                s_shard[r]  = g_val * s_shard[r] + k_reg[r] * delta_col;
                 attn_partial += s_shard[r] * q_reg[r];
             }
 
@@ -158,6 +264,7 @@ gated_delta_net_cuda(const float * q,
 
             if (lane_in_col == 0) {
                 attn_data[col] = attn_col * scale;
+            }
             }
         } else {
             // kv[col] = sum_i g[i] * S[i][col] * k[i]
@@ -227,10 +334,10 @@ static void launch_gated_delta_net(
         int64_t sb1,   int64_t sb2, int64_t sb3,
         int64_t neqk1, int64_t rq3,
         float scale, int64_t state_slot_stride, int K,
-        const ggml_cuda_gdn_prologue pro, cudaStream_t stream) {
+        const ggml_cuda_gdn_prologue pro, cudaStream_t stream, float * log, bool compact) {
     //TODO: Add chunked kernel for even faster pre-fill
     const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
-    // one column per warp (see the kernel); shrink the CTA when the wider CTA would leave
+
     // SMs without a CTA, so small head counts keep the device filled
     const int nsm = ggml_cuda_info().devices[ggml_cuda_get_device()].nsm;
     const int cols_per_warp = gdn_cols_per_warp;
@@ -251,26 +358,26 @@ static void launch_gated_delta_net(
             ggml_cuda_kernel_launch(gated_delta_net_cuda<16, KDA, keep_rs_t, Prologue>, launch_params,
                 q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
                 n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
-                sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, pro);
+                sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, pro, log, compact);
             break;
         case 32:
             ggml_cuda_kernel_launch(gated_delta_net_cuda<32, KDA, keep_rs_t, Prologue>, launch_params,
                 q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
                 n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
-                sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, pro);
+                sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, pro, log, compact);
             break;
         case 64: {
             ggml_cuda_kernel_launch(gated_delta_net_cuda<64, KDA, keep_rs_t, Prologue>, launch_params,
                 q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
                 n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
-                sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, pro);
+                sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, pro, log, compact);
             break;
         }
         case 128: {
             ggml_cuda_kernel_launch(gated_delta_net_cuda<128, KDA, keep_rs_t, Prologue>, launch_params,
                 q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
                 n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
-                sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, pro);
+                sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, pro, log, compact);
             break;
         }
         default:
@@ -355,8 +462,6 @@ static void ggml_cuda_op_gated_delta_net_impl(
         state_slot_stride = cache->slot_stride;
     }
 
-
-
     const float * q_rec   = q_d;
     const float * k_rec   = k_d;
     const float * v_rec   = v_d;
@@ -371,8 +476,9 @@ static void ggml_cuda_op_gated_delta_net_impl(
 
     if constexpr (GGML_CUDA_GDN_CHUNK_SM70_COMPILED) {
         const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
-        const int64_t n_c = ggml_cuda_gdn_chunk_sm70_n_tokens(cc, S_v, H, neqk1, n_tokens, n_seqs, rq3, kda, K);
-        if (n_c > 0) {
+        const int partition_k = std::max(K, ggml_get_op_params_i32(dst, 2));
+        const int64_t n_c = ggml_cuda_gdn_chunk_sm70_n_tokens(cc, S_v, H, neqk1, n_tokens, n_seqs, rq3, kda, partition_k);
+        if (n_c > 0 && dst->src[6] == nullptr) {
             h_mid.alloc(ctx.pool(), H * S_v * S_v);
 
             ggml_cuda_gdn_chunk_args args = {};
@@ -384,6 +490,7 @@ static void ggml_cuda_op_gated_delta_net_impl(
                 args.sk1 = prologue->sk1;
                 args.sk2 = prologue->sk2;
                 args.l2norm  = true;
+                args.standalone_rms_order = prologue->standalone_rms_order;
                 args.eps_q   = prologue->eps_q;
                 args.scale_q = prologue->scale_q;
                 args.eps_k   = prologue->eps_k;
@@ -427,35 +534,43 @@ static void ggml_cuda_op_gated_delta_net_impl(
         }
     }
 
+    float * log = nullptr;
+    if (const auto * record = dst->src[6]) {
+        GGML_ASSERT(!kda && K == 1 && n_rec == n_tokens && n_tokens <= 16);
+        GGML_ASSERT(record->type == GGML_TYPE_F32 && ggml_is_contiguous(record));
+        GGML_ASSERT(ggml_nelements(record) >= n_tokens * n_seqs * H * (2 * S_v + 1));
+        log = static_cast<float *>(record->data);
+    }
+
     if (kda) {
         if (keep_rs) {
             launch_gated_delta_net<true, true, false>(q_rec, k_rec, v_rec, g_rec, b_rec, s_rec, dst_rec, state_d,
                 S_v, H, n_rec, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
-                sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, {}, stream);
+                sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, {}, stream, log, ggml_get_op_params_i32(dst, 2) != 0);
         } else {
             launch_gated_delta_net<true, false, false>(q_rec, k_rec, v_rec, g_rec, b_rec, s_rec, dst_rec, state_d,
                 S_v, H, n_rec, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
-                sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, {}, stream);
+                sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, {}, stream, log, ggml_get_op_params_i32(dst, 2) != 0);
         }
     } else if (prologue != nullptr) {
         if (keep_rs) {
             launch_gated_delta_net<false, true, true>(q_rec, k_rec, v_rec, g_rec, b_rec, s_rec, dst_rec, state_d,
                 S_v, H, n_rec, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
-                sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, *pro_rec_p, stream);
+                sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, *pro_rec_p, stream, log, ggml_get_op_params_i32(dst, 2) != 0);
         } else {
             launch_gated_delta_net<false, false, true>(q_rec, k_rec, v_rec, g_rec, b_rec, s_rec, dst_rec, state_d,
                 S_v, H, n_rec, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
-                sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, *pro_rec_p, stream);
+                sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, *pro_rec_p, stream, log, ggml_get_op_params_i32(dst, 2) != 0);
         }
     } else {
         if (keep_rs) {
             launch_gated_delta_net<false, true, false>(q_rec, k_rec, v_rec, g_rec, b_rec, s_rec, dst_rec, state_d,
                 S_v, H, n_rec, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
-                sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, {}, stream);
+                sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, {}, stream, log, ggml_get_op_params_i32(dst, 2) != 0);
         } else {
             launch_gated_delta_net<false, false, false>(q_rec, k_rec, v_rec, g_rec, b_rec, s_rec, dst_rec, state_d,
                 S_v, H, n_rec, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
-                sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, {}, stream);
+                sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, {}, stream, log, ggml_get_op_params_i32(dst, 2) != 0);
         }
     }
 }

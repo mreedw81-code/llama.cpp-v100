@@ -218,6 +218,11 @@ add_library(ggml-base
             ggml-opt.cpp
             ggml-threading.cpp
             ggml-threading.h
+            ggml-safe-io.cpp
+            ggml-safe-io.h
+            ggml-safe-io-authority.h
+            ggml-pin-settle.cpp
+            ggml-pin-settle.h
             ggml-quants.c
             ggml-quants.h
             gguf.cpp)

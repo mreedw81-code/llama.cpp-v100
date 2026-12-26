@@ -5,6 +5,8 @@
 #include "sampling.h"
 
 struct common_speculative;
+class llama_current_index;
+bool spare_sample(common_speculative * spec, llama_current_index & session);
 
 // comma separated list the provided types
 std::string common_speculative_type_name_str(const std::vector<enum common_speculative_type> & types);
@@ -47,8 +49,6 @@ struct common_speculative_output_limits {
 common_speculative_output_limits common_speculative_get_output_limits(
         int32_t n_batch, int32_t n_parallel, int32_t n_draft);
 
-
-
 common_speculative_output_limits common_get_output_limits(const common_params & params);
 
 // return true if the target and draft models have compatible vocabs
@@ -85,23 +85,16 @@ struct common_speculative_draft_params {
     float    temp = 1.0f;
     uint32_t seed = LLAMA_DEFAULT_SEED;
 
-
     bool use_rejection = false;
 
-
-
     std::vector<common_sampler_draft_q> * result_q_dflash = nullptr;
+    size_t * result_mtp_size = nullptr;  
 };
 
 common_speculative_draft_params & common_speculative_get_draft_params(common_speculative * spec, llama_seq_id seq_id);
 
 // optionally call once at the beginning of a new generation
 void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, const llama_tokens & prompt);
-
-
-
-
-
 
 void common_speculative_set_prompt_end(common_speculative * spec, llama_seq_id seq_id, llama_pos pos_end);
 

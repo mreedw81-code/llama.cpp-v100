@@ -610,8 +610,6 @@ void ggml_cuda_op_xielu(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     }
 }
 
-
-
 /* silu_back */
 
 static __device__ __forceinline__ float op_silu_back(float grad, float x) {
@@ -747,11 +745,6 @@ static void ggml_cuda_op_unary_mul_impl(ggml_backend_cuda_context & ctx, ggml_te
     }
 }
 
-
-
-
-
-
 static __global__ void scale_silu_kernel(const float * x, float * dst, const float scale, const int64_t k) {
     ggml_cuda_pdl_lc();
     const int64_t i = int64_t(blockDim.x)*blockIdx.x + threadIdx.x;
@@ -766,8 +759,6 @@ static __global__ void scale_silu_kernel(const float * x, float * dst, const flo
 }
 
 void ggml_cuda_op_scale_silu(ggml_backend_cuda_context & ctx, ggml_tensor * scale_node, ggml_tensor * silu_node) {
-
-
 
     const ggml_tensor * x = scale_node->src[0];
 
@@ -802,11 +793,6 @@ void ggml_cuda_op_unary_mul(ggml_backend_cuda_context & ctx, ggml_tensor * unary
     }
 }
 
-
-
-
-
-
 static __global__ void sigmoid_mul_add_rows_kernel(const float * x, const float * g, const float * a, float * dst,
                                                    const int64_t ncols, const int64_t k) {
     ggml_cuda_pdl_lc();
@@ -838,10 +824,6 @@ void ggml_cuda_op_sigmoid_mul_add_rows(ggml_backend_cuda_context & ctx, ggml_ten
     ggml_cuda_kernel_launch(sigmoid_mul_add_rows_kernel, launch_params,
         (const float *) x->data, (const float *) g->data, (const float *) a->data, (float *) add->data, x->ne[0], k);
 }
-
-
-
-
 
 template <float (*op)(float), bool write_f16>
 static __global__ void unary_gated_view_kernel(
@@ -882,7 +864,6 @@ static void unary_gated_view_cuda(
     ggml_cuda_kernel_launch(kernel, launch_params, x, g, dst, dst_f16, k, nc, ne0, ne2, nb1, nb2, nb3);
 }
 
-
 void ggml_cuda_op_cont_sigmoid_mul(ggml_backend_cuda_context & ctx, ggml_tensor * cont, ggml_tensor * sigmoid, ggml_tensor * mul,
                                    half * dst_f16) {
     const ggml_tensor * gate = cont->src[0];
@@ -901,12 +882,6 @@ void ggml_cuda_op_cont_sigmoid_mul(ggml_backend_cuda_context & ctx, ggml_tensor 
         k, nc, gate->ne[0], gate->ne[2],
         gate->nb[1] / sizeof(float), gate->nb[2] / sizeof(float), gate->nb[3] / sizeof(float), stream);
 }
-
-
-
-
-
-
 
 static __global__ void gdn_gating_kernel(
         const float * beta, float * beta_out, const int64_t n_beta,

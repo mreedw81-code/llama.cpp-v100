@@ -962,7 +962,6 @@ llama_token llama_sampler_sample(struct llama_sampler * smpl, struct llama_conte
     return token;
 }
 
-
 void llama_sampler_chain_add(struct llama_sampler * chain, struct llama_sampler * smpl) {
     auto * p = (llama_sampler_chain *) chain->ctx;
     p->samplers.push_back({
@@ -1428,7 +1427,6 @@ float llama_sampler_dist_draw_u(struct llama_sampler * smpl) {
     }
 
     auto * ctx = (llama_sampler_dist *) smpl->ctx;
-
 
     return (float) (ctx->rng() >> 8) * (1.0f / 16777216.0f);
 }
@@ -2973,14 +2971,7 @@ static void llama_sampler_penalties_apply(struct llama_sampler * smpl, llama_tok
         return;
     }
 
-    // Apply frequency and presence penalties to the cur_p
-    for (size_t i = 0; i < cur_p->size; ++i) {
-        const auto token_iter = ctx->token_count.find(cur_p->data[i].id);
-        if (token_iter == ctx->token_count.end()) {
-            continue;
-        }
-
-        const int count = token_iter->second;
+    auto penalize = [&](size_t i, int count) {
 
         assert(count > 0 && count <= ctx->penalty_last_n);
 
@@ -2993,6 +2984,23 @@ static void llama_sampler_penalties_apply(struct llama_sampler * smpl, llama_tok
         }
 
         cur_p->data[i].logit -= float(count) * ctx->penalty_freq + float(count > 0) * ctx->penalty_present;
+    };
+
+    bool dense = (cur_p->size == (size_t) ctx->n_vocab) && ctx->token_count.size() < cur_p->size / 4;
+    if (dense) {
+        for (size_t i = 0; i < cur_p->size; ++i) {
+            if (cur_p->data[i].id != (llama_token) i) { dense = false; break; }
+        }
+    }
+    if (dense) {
+        for (const auto & entry : ctx->token_count) {
+            if ((size_t) entry.first < cur_p->size) { penalize((size_t) entry.first, entry.second); }
+        }
+    } else {
+        for (size_t i = 0; i < cur_p->size; ++i) {
+            const auto it = ctx->token_count.find(cur_p->data[i].id);
+            if (it != ctx->token_count.end()) { penalize(i, it->second); }
+        }
     }
 
     cur_p->sorted = false;
@@ -4390,6 +4398,59 @@ void llama_perf_sampler_print(const struct llama_sampler * chain) {
     const auto data = llama_perf_sampler(chain);
 
     LLAMA_LOG_INFO("%s:    samplers time = %10.2f ms / %5d runs\n", __func__, data.t_sample_ms, data.n_sample);
+}
+
+extern "C" LLAMA_API bool llama_sampler_dense_prefix(llama_sampler *, const float *, int, std::vector<float> &, std::vector<llama_token_data> &, llama_token_data_array &);
+
+extern "C" LLAMA_API bool llama_sampler_dense_prefix(llama_sampler * smpl, const float * logits,
+        int n, std::vector<float> & values, std::vector<llama_token_data> & candidates,
+        llama_token_data_array & view) {
+    if (smpl->iface != &llama_sampler_chain_i) return false;
+    auto * chain = static_cast<llama_sampler_chain *>(smpl->ctx);
+    if (chain->is_init) return false;
+    size_t top = 0;
+    for (; top < chain->samplers.size(); ++top) {
+        auto * p = chain->samplers[top].ptr;
+        if (p->iface == &llama_sampler_top_k_i) break;
+        if (p->iface != &llama_sampler_penalties_i && p->iface != &llama_sampler_logit_bias_i) return false;
+    }
+    if (top == chain->samplers.size()) return false;
+    const int k = static_cast<llama_sampler_top_k *>(chain->samplers[top].ptr->ctx)->k;
+    if (k <= 0 || k > 128 || n < 8*k) return false;
+    values.assign(logits, logits+n);
+    for (size_t j=0; j<top; ++j) {
+        auto * p=chain->samplers[j].ptr;
+        if (p->iface == &llama_sampler_logit_bias_i) {
+            for (const auto & b : static_cast<llama_sampler_logit_bias *>(p->ctx)->logit_bias) {
+                if (b.token >= 0 && b.token < n) values[b.token] += b.bias;
+            }
+        } else {
+            auto * pen=static_cast<llama_sampler_penalties *>(p->ctx);
+            if (pen->is_disabled()) continue;
+            for (const auto & item : pen->token_count) {
+                if (item.first < 0 || item.first >= n) continue;
+                float & x=values[item.first];
+                if (x <= 0) x *= pen->penalty_repeat; else x /= pen->penalty_repeat;
+                x -= float(item.second)*pen->penalty_freq + float(item.second>0)*pen->penalty_present;
+            }
+        }
+    }
+
+    const int prefix=8*k;
+    float thresholds[1024];
+    std::copy_n(values.data(),prefix,thresholds);
+    for (int i=0;i<prefix;++i) if (std::isnan(thresholds[i])) return false;
+    std::nth_element(thresholds, thresholds+k-1, thresholds+prefix,std::greater<float>());
+    float bound=thresholds[k-1];
+    candidates.clear();
+    for (int i=0;i<n;++i) {
+        float x=values[i];
+        if (std::isnan(x)) return false;
+        if (i<prefix || x>bound) candidates.push_back({i,x,0.0f});
+    }
+    view={candidates.data(),candidates.size(),-1,false};
+    for (size_t j=top;j<chain->samplers.size();++j) llama_sampler_apply(chain->samplers[j].ptr,&view);
+    return true;
 }
 
 void llama_perf_sampler_reset(struct llama_sampler * chain) {

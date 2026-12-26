@@ -85,6 +85,7 @@ float ggml_table_f32_e8m0_half[1 << 8];
 
 // precomputed f32 table for ue4m3 (1 KB) (simd-mappings.h)
 float ggml_table_f32_ue4m3[1 << 8];
+float ggml_table_f32_f8_e4m3[1 << 8];
 
 #if defined(__ARM_ARCH)
 struct ggml_arm_arch_features_type {
@@ -294,6 +295,12 @@ static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
         .from_float               = quantize_row_nvfp4,
         .vec_dot                  = ggml_vec_dot_nvfp4_q8_0,
         .vec_dot_type             = GGML_TYPE_Q8_0,
+        .nrows                    = 1,
+    },
+    [GGML_TYPE_F8_E4M3] = {
+        .from_float               = quantize_row_f8_e4m3,
+        .vec_dot                  = ggml_vec_dot_f8_e4m3_f32,
+        .vec_dot_type             = GGML_TYPE_F32,
         .nrows                    = 1,
     },
     [GGML_TYPE_Q2_K] = {
@@ -1504,8 +1511,6 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
     ggml_vec_dot_t    const vec_dot      = type_traits_cpu[type].vec_dot;
     enum ggml_type    const vec_dot_type = type_traits_cpu[type].vec_dot_type;
 
-
-
     const bool swiglu = epilogue == GGML_MUL_MAT_ID_EPILOGUE_SWIGLU;
     GGML_ASSERT(!swiglu || (ir0_start % 2 == 0 && ir0_end % 2 == 0));
 
@@ -1586,7 +1591,6 @@ static void ggml_compute_forward_mul_mat_id(
     enum ggml_type    const vec_dot_type    = type_traits_cpu[type].vec_dot_type;
     ggml_from_float_t const from_float      = type_traits_cpu[vec_dot_type].from_float;
 
-
     const int32_t epilogue = ggml_mul_mat_id_get_epilogue(dst);
     const bool    swiglu   = epilogue == GGML_MUL_MAT_ID_EPILOGUE_SWIGLU;
 
@@ -1600,15 +1604,11 @@ static void ggml_compute_forward_mul_mat_id(
     GGML_ASSERT(nb1 <= nb2);
     GGML_ASSERT(nb2 <= nb3);
 
-
     GGML_ASSERT(!swiglu || (ne01 % 2 == 0 && dst->type == GGML_TYPE_F16));
 
     // row groups
     const int n_ids = ids->ne[0]; // n_expert_used
     const int n_as  = ne02;       // n_expert
-
-
-
 
     const bool    expert_parallel = ggml_mul_mat_id_is_expert_parallel(dst);
     const int32_t n_expert_total  = expert_parallel ? ggml_mul_mat_id_get_n_expert_total(dst) : n_as;
@@ -1619,7 +1619,6 @@ static void ggml_compute_forward_mul_mat_id(
     if (src1->type != vec_dot_type) {
         incr_ptr_aligned(&wdata_cur, ggml_row_size(vec_dot_type, ggml_nelements(src1)), sizeof(int64_t));
     }
-
 
     float * wdata_wide = NULL;
     if (src1->type != vec_dot_type && src1->type != GGML_TYPE_F32) {
@@ -1679,8 +1678,6 @@ static void ggml_compute_forward_mul_mat_id(
                         continue;
                     }
 
-
-
                     float * wide_row = wdata_wide + ((i13*ne12 + i12)*ne11 + i11)*ne10 + ne10_block_start*bs;
                     if (src1->type == GGML_TYPE_F16) {
                         ggml_cpu_fp16_to_fp32((const ggml_fp16_t *) src1_row, wide_row, n_block);
@@ -1697,10 +1694,6 @@ static void ggml_compute_forward_mul_mat_id(
     if (ith == 0) {
         // initialize matrix_row_counts
         memset(matrix_row_counts, 0, n_as*sizeof(int64_t));
-
-
-
-
 
         const int16_t * expert_lut = ggml_expert_store_node_lut(dst);
         GGML_ASSERT(expert_lut != NULL);
@@ -1749,8 +1742,6 @@ static void ggml_compute_forward_mul_mat_id(
             continue;
         }
 
-        // tiled takes over if profitable for this expert (see tiled.h). it is a plain F32 matmul
-        // without an epilogue, so a fused epilogue stays on the row-block loop below
         if (!swiglu && ggml_compute_forward_mul_mat_id_tiled(params, dst, cur_a, cne1, (const int32_t *) &MMID_MATRIX_ROW(cur_a, 0), tiled_scratch)) {
             continue;
         }
@@ -1777,7 +1768,6 @@ static void ggml_compute_forward_mul_mat_id(
             nchunk0 = nr0 > nr1 ? nth : 1;
             nchunk1 = nr0 > nr1 ? 1 : nth;
         }
-
 
         const int64_t dr0 = GGML_PAD((nr0 + nchunk0 - 1) / nchunk0, swiglu ? 2 : 1);
         const int64_t dr1 = (nr1 + nchunk1 - 1) / nchunk1;
@@ -2755,14 +2745,7 @@ static bool ggml_thread_apply_affinity(const bool * mask) {
         }
     }
 
-#ifdef __ANDROID__
-    err = sched_setaffinity(0, sizeof(cpuset), &cpuset);
-    if (err < 0) {
-        err = errno;
-    }
-#else
     err = pthread_setaffinity_np(pthread_self(), sizeof(cpuset), &cpuset);
-#endif
     if (err != 0) {
         fprintf(stderr, "warn: failed to set affinity mask 0x%llx : %s (%d)\n", (unsigned long long)mask, strerror(err), err);
         return false;
@@ -2920,16 +2903,6 @@ struct ggml_cplan ggml_graph_plan(
     if (n_threads <= 0) {
         n_threads = threadpool ? threadpool->n_threads : GGML_DEFAULT_N_THREADS;
     }
-
-#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
-    // Emscripten without pthreads support can only use a single thread
-    n_threads = 1;
-#endif
-
-#if defined(__wasi__)
-    // WASI doesn't support parallelism yet
-    n_threads = 1;
-#endif
 
     size_t work_size = 0;
 
@@ -3147,7 +3120,6 @@ struct ggml_cplan ggml_graph_plan(
                 case GGML_OP_QSA_SELECT:
                     {
 
-
                         const bool    pool_only = ggml_get_op_params_i32(node, 3) == 1;
                         const int64_t n_embd    = node->src[1]->ne[0];
                         const int64_t n_pool    = node->src[pool_only ? 3 : 5]->ne[0];
@@ -3179,7 +3151,6 @@ struct ggml_cplan ggml_graph_plan(
 
     return cplan;
 }
-
 
 // Try to fuse the current node with subsequent nodes for better performance.
 // Returns the number of nodes skipped by fusion (>=1), or 0 if no fusion was applied.
@@ -4019,6 +3990,7 @@ void ggml_cpu_init(void) {
             // initialize UE4M3 table (256 entries)
             for (int i = 0; i < (1 << 8); ++i) {
                 ggml_table_f32_ue4m3[i] = ggml_ue4m3_to_fp32(i);
+                ggml_table_f32_f8_e4m3[i] = ggml_f8_e4m3_to_fp32(i);
             }
 
             const uint64_t t_end = ggml_time_us(); UNUSED(t_end);
