@@ -19400,6 +19400,12 @@ int main(int argc, char ** argv) {
             const int    tbo_jobs     = tbo_jobs_env != nullptr ? std::max(1, std::atoi(tbo_jobs_env)) : 1;
             ggml_backend_set_n_threads_fn(backend.get(), std::max<int>(1, (int) N_THREADS / tbo_jobs));
         }
+        if (std::getenv("TBO_GRAPH_UNCACHED") != nullptr) {
+            auto set_graph_uncached = (ggml_backend_set_graph_uncached_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_set_graph_uncached");
+            if (set_graph_uncached) {
+                set_graph_uncached(backend.get(), true);
+            }
+        }
 
         size_t free, total;  // NOLINT
         ggml_backend_dev_memory(dev, &free, &total);

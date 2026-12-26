@@ -44,6 +44,7 @@
 /tags
 /.build/
 /build*
+/cmp-hybrid/provenance/sass/all-cubins.txt
 /release
 /debug
 /libllama.so
