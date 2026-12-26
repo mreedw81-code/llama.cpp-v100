@@ -199,6 +199,8 @@ LLAMA_API int32_t llama_layer_inp_sink_col(struct llama_context * ctx, llama_seq
 
 
 
+LLAMA_API bool llama_model_h_nextn_sink_ok(const struct llama_model * model);
+
 LLAMA_API bool llama_enable_h_nextn_sink(struct llama_context * ctx, bool is_target, uint32_t n_h_rows);
 
 
