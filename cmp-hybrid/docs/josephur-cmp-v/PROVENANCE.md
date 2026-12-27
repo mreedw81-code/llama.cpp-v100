@@ -6,14 +6,14 @@ is compiled, and nothing here changes the behaviour of this checkout.
 
 ## Source identity
 
-| Field | Value |
-| --- | --- |
-| Repository | `https://github.com/Josephur/llama.cmp-v` |
-| Documentation site | `https://josephur.github.io/llama.cmp-v/` |
-| Upstream base pinned by the author | `4d9176092d00586775af140581bb0b558ddc4389` |
-| Public source tree recorded by the author | `902c159d30bc3ff45426bc0ca74e38deec3c5d00` |
-| Imported subtree | `cmp/` (minus `cmp/patches/`) |
-| Import method | `git archive <tip> cmp/ \| tar -x --strip-components=1` |
+| Field                                     | Value                                                   |
+| ----------------------------------------- | ------------------------------------------------------- |
+| Repository                                | `https://github.com/Josephur/llama.cmp-v`               |
+| Documentation site                        | `https://josephur.github.io/llama.cmp-v/`               |
+| Upstream base pinned by the author        | `4d9176092d00586775af140581bb0b558ddc4389`              |
+| Public source tree recorded by the author | `902c159d30bc3ff45426bc0ca74e38deec3c5d00`              |
+| Imported subtree                          | `cmp/` (minus `cmp/patches/`)                           |
+| Import method                             | `git archive <tip> cmp/ \| tar -x --strip-components=1` |
 
 The two SHAs above are copied from the author's own `manifest.json`. That file is
 vendored unchanged at `cmp-hybrid/patches/manifest.json`.

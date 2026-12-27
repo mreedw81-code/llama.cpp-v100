@@ -7,14 +7,14 @@ research corpus and the one llama.cpp server patch.
 
 ## Source identity
 
-| Field | Value |
-| --- | --- |
-| Repository | `https://github.com/Brazzo978/CmpUnlocker-100-210` |
-| Commit | `627cdfa` — "Index all archived CMP100 research campaigns", 2026-09-25 |
-| Root commit | same commit; the repository has a single commit |
-| License | GPL-2.0 (verbatim `LICENSE` retained) |
+| Field          | Value                                                                              |
+| -------------- | ---------------------------------------------------------------------------------- |
+| Repository     | `https://github.com/Brazzo978/CmpUnlocker-100-210`                                 |
+| Commit         | `627cdfa` — "Index all archived CMP100 research campaigns", 2026-09-25             |
+| Root commit    | same commit; the repository has a single commit                                    |
+| License        | GPL-2.0 (verbatim `LICENSE` retained)                                              |
 | Imported paths | `docs/ tools/ patches/ results/ scripts/ systemd/ src/` plus top-level policy docs |
-| Import method | `git archive 627cdfa -- <paths> \| tar -x` |
+| Import method  | `git archive 627cdfa -- <paths> \| tar -x`                                         |
 
 The source repository publishes an explicit file allowlist
 (`PUBLICATION_BOUNDARY.md`, enforced by `tools/check_public_boundary.py`) and
@@ -49,15 +49,15 @@ material imported here does not supersede either statement.
 Adds an optional legacy CUPTI metric collector to `llama-server`. Seven files,
 1049 insertions and 6 deletions:
 
-| File | Lines |
-| --- | --- |
-| `tools/server/server-cupti.cpp` | +936 (new file) |
-| `tools/server/server-cupti.h` | +34 (new file) |
-| `tools/server/server.cpp` | +44 |
-| `tools/server/CMakeLists.txt` | +21 |
-| `tools/server/server-context.cpp` | +10 |
-| `tools/server/server-context.h` | +6 |
-| `CMakeLists.txt` | +4 |
+| File                              | Lines           |
+| --------------------------------- | --------------- |
+| `tools/server/server-cupti.cpp`   | +936 (new file) |
+| `tools/server/server-cupti.h`     | +34 (new file)  |
+| `tools/server/server.cpp`         | +44             |
+| `tools/server/CMakeLists.txt`     | +21             |
+| `tools/server/server-context.cpp` | +10             |
+| `tools/server/server-context.h`   | +6              |
+| `CMakeLists.txt`                  | +4              |
 
 ### Application status — not applied, and why
 

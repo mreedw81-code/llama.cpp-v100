@@ -5,10 +5,10 @@ changes the behaviour of this checkout. Each subtree carries its own
 `PROVENANCE.md` recording source repository, commit, licence and what was and was
 not taken.
 
-| Directory | Source | Why it is here |
-| --- | --- | --- |
-| `cmpunlocker/` | `Brazzo978/CmpUnlocker-100-210` @ `627cdfa` | CMP 100-210 SM, topology, PCIe and telemetry research; one optional CUPTI metrics patch for `llama-server` |
-| `../docs/josephur-cmp-v/` | `Josephur/llama.cmp-v` | SM70 D256 shared-Q and dp4a routing measurements plus per-patch write-ups |
+| Directory                 | Source                                      | Why it is here                                                                                             |
+| ------------------------- | ------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| `cmpunlocker/`            | `Brazzo978/CmpUnlocker-100-210` @ `627cdfa` | CMP 100-210 SM, topology, PCIe and telemetry research; one optional CUPTI metrics patch for `llama-server` |
+| `../docs/josephur-cmp-v/` | `Josephur/llama.cmp-v`                      | SM70 D256 shared-Q and dp4a routing measurements plus per-patch write-ups                                  |
 
 The eight-patch series from `Josephur/llama.cmp-v` is vendored, blob-identical, at
 `../patches/`, not here. It was not re-imported as a duplicate.
